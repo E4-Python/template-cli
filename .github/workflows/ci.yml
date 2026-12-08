@@ -28,6 +28,8 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           version: '0.13.13'
+          # 잠금 파일이 없는 템플릿 저장소라 캐시 키를 못 만듦(생성물은 매번 새로 받음)
+          enable-cache: false
       - name: 생성물 검사
         env:
           COMBO: ${{ matrix.combo }}

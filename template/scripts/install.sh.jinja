@@ -292,6 +292,8 @@ EOF
             unset "$name" ;;
         esac
       done
+      # --- 앱 고유: 설치 확인용 환경변수(설정 없이 dry-run 이 돌게, 예 export X=시험값) ---
+      # --- 앱 고유 끝 ---
       # shellcheck disable=SC2030  # 이 하위 셸에서만 바꿈
       XDG_CONFIG_HOME="$tmp_dir/empty-config"
       export XDG_CONFIG_HOME
@@ -317,10 +319,12 @@ EOF
     *":$bin_dir:"*) note "설치 완료: {{ app_name }} --help 로 확인" ;;
     *) note "설치 완료. $bin_dir 가 PATH 에 없음: uv tool update-shell 실행 뒤 새 셸에서 {{ app_name }} 사용" ;;
   esac
+  # --- 앱 고유: 설치 뒤 안내 ---
 {%- if has_config %}
   # shellcheck disable=SC2031  # clean_run 하위 셸의 XDG_CONFIG_HOME 변경은 의도(여기는 사용자 값)
   note "다음: {{ app_name }} init 으로 설정 파일(${XDG_CONFIG_HOME:-$HOME/.config}/{{ app_name }}/config.yaml)을 만들고 고친 뒤 {{ app_name }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}"
 {%- endif %}
+  # --- 앱 고유 끝 ---
 }
 
 main "$@"

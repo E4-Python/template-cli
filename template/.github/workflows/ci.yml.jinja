@@ -13,8 +13,9 @@ permissions:
 jobs:
   test:
     runs-on: {% raw %}${{ vars.RUNNER_LIGHT || 'arc-linux-low' }}{% endraw %}
-    # 실측 1분 안팎(의존성 설치 포함). 러너 대기·설치 지연 여유
+    # --- 앱 고유: 제한 시간(실측 근거. 기본은 의존성 설치 포함 1분 안팎에 러너 대기·설치 지연 여유) ---
     timeout-minutes: 15
+    # --- 앱 고유 끝 ---
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3

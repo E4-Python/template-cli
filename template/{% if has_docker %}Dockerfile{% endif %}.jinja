@@ -22,12 +22,14 @@ WORKDIR /src
 # 제3자 의존성 계층(pyproject.toml·uv.lock 만 필요, 소스가 바뀌어도 재사용): uv.lock 의 해시 고정 목록 설치.
 # 의존 dist wheel(비공개 git 의존)은 목록에서 빼고 아래에서 확장 모듈 wheel 로 설치
 COPY pyproject.toml uv.lock ./
+# --- 앱 고유: 제3자 의존성 설치(뺄 패키지 --no-emit-package 추가, 색인이 필요하면 uv sync --frozen 등으로 바꿈) ---
 RUN uv export --frozen --no-dev --no-emit-project{% for d in dist_deps %} --no-emit-package {{ d.name }}{% endfor %} \
       -q -o /tmp/requirements.txt \
  && uv venv /opt/venv \
  && uv pip install --python /opt/venv/bin/python --require-hashes -r /tmp/requirements.txt \
  && uv export --frozen --only-dev --no-emit-project --no-hashes -q -o /src/dev-requirements.txt \
  && rm -rf /tmp/requirements.txt "$UV_CACHE_DIR"
+# --- 앱 고유 끝 ---
 COPY README.md ./
 COPY scripts ./scripts
 COPY src ./src
@@ -47,6 +49,8 @@ RUN find /opt/venv \( -name '*.dist-info' -prune \) -o \
       \( \( -name '__pycache__' -o -name 'tests' -o -name 'test' -o -name '*.pyi' -o -name '*.a' \) \
          -prune -exec rm -rf {} + \) \
  && rm -f /opt/venv/bin/uv /opt/venv/bin/pip*
+# --- 앱 고유: builder 추가 정리(큰 의존성의 헤더·데이터 등) ---
+# --- 앱 고유 끝 ---
 
 FROM python:3.15-slim AS runtime
 ARG UID=10001
@@ -77,6 +81,8 @@ HEALTHCHECK --interval=15s --timeout=10s --start-period=20s --retries=3 \
 # --- 앱 고유 끝 ---
 {%- endif %}
 ENTRYPOINT ["{{ app_name }}"]
+# --- 앱 고유: 기본 인자(CMD)·볼륨 ---
+# --- 앱 고유 끝 ---
 
 # 컴파일 산출물 시험: 런타임 이미지에 pytest 만 얹어 tests 실행(빌드 중 실행, 실패하면 빌드 실패)
 # 소스 대상 전체 시험은 저장소의 uv run pytest
@@ -90,6 +96,8 @@ RUN --mount=from=builder,source=/usr/local/bin/uv,target=/usr/local/bin/uv \
  && mkdir -p /work && chown ${UID}:${GID} /work
 COPY --chown=${UID}:${GID} pyproject.toml /work/
 COPY --chown=${UID}:${GID} tests /work/tests
+# --- 앱 고유: 시험 추가 파일(COPY)·pytest 옵션(예 ENV PYTEST_ADDOPTS="-m 'not rtsp'") ---
+# --- 앱 고유 끝 ---
 USER ${UID}:${GID}
 WORKDIR /work
 # 소스가 아니라 .so 를 시험하는지 먼저 단언

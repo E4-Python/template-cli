@@ -4,6 +4,14 @@ _min_copier_version: "9.4"
 _subdirectory: template
 _templates_suffix: .jinja
 _answers_file: .copier-answers.yml
+# 앱 본체(처음 생성 뒤 앱이 다시 쓰는 파일)는 copier update 가 덮어쓰지 않는다
+_skip_if_exists:
+  - README.md
+  - src/*/cli.py
+  - src/*/config.py
+  - src/*/config.example.yaml
+  - tests/conftest.py
+  - tests/test_cli.py
 
 app_name:
   type: str

@@ -11,10 +11,14 @@ dependencies = [
 {%- if has_config %}
     "pyyaml>=6.0",
 {%- endif %}
+    # --- 앱 고유: 제3자 의존성 ---
+    # --- 앱 고유 끝 ---
 ]
 
 [project.scripts]
 {{ app_name }} = "{{ package_name }}.cli:main"
+# --- 앱 고유: 추가 명령 ---
+# --- 앱 고유 끝 ---
 
 # 의존 dist wheel 목록(비공개 git 의존, 릴리스 태그로 고정). 정식판 wheel 은 공개 <저장소>-dist 에 같은 태그로 있고
 # 설치 스크립트·이미지·릴리스 시험은 그 wheel 을 받는다(scripts/dist_deps.py 가 이 표 한 곳에서 목록을 읽음)
@@ -22,12 +26,19 @@ dependencies = [
 {%- for d in dist_deps %}
 {{ d.name }} = { git = "https://github.com/{{ d.repo }}", tag = "{{ d.tag }}" }
 {%- endfor %}
+# --- 앱 고유: 추가 출처(색인 지정 등. git+태그 항목은 의존 dist wheel 로 읽히므로 위 목록에만 둠) ---
+# --- 앱 고유 끝 ---
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
     "ruff>=0.8",
+    # --- 앱 고유: 개발·시험 의존성 ---
+    # --- 앱 고유 끝 ---
 ]
+
+# --- 앱 고유: 추가 도구 설정([tool.uv] override-dependencies·[[tool.uv.index]] 등) ---
+# --- 앱 고유 끝 ---
 
 [build-system]
 requires = ["hatchling", "hatch-vcs"]
@@ -44,8 +55,10 @@ describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match",
 packages = ["src/{{ package_name }}"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
 addopts = ["--import-mode=importlib"]
+# --- 앱 고유: 시험 폴더·마커 ---
+testpaths = ["tests"]
+# --- 앱 고유 끝 ---
 
 [tool.ruff]
 src = ["src", "tests"]

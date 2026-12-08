@@ -15,3 +15,5 @@ wheels/
 *.log
 # init 으로 만든 로컬 설정(예시는 src/<패키지>/config.example.yaml)
 /config.yaml
+# --- 앱 고유: 무시할 파일 ---
+# --- 앱 고유 끝 ---

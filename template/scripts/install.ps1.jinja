@@ -378,6 +378,8 @@
             foreach ($name in @($psi.EnvironmentVariables.Keys)) {
                 if ($name -match $pattern) { $psi.EnvironmentVariables.Remove($name) }
             }
+            # --- 앱 고유: 설치 확인용 환경변수(설정 없이 dry-run 이 돌게, 예 $psi.EnvironmentVariables['X'] = '시험값') ---
+            # --- 앱 고유 끝 ---
             $psi.EnvironmentVariables['PYTHONUTF8'] = '1'
             $psi.EnvironmentVariables['APPDATA'] = Join-Path ([IO.Path]::GetTempPath()) ('{{ app_name }}-noconfig-' + [guid]::NewGuid().ToString('N'))
             $p = [System.Diagnostics.Process]::Start($psi)
@@ -411,9 +413,11 @@
         } else {
             Note "설치 완료. $binDir 가 PATH 에 없음: uv tool update-shell 실행 뒤 새 창에서 {{ app_name }} 사용"
         }
+        # --- 앱 고유: 설치 뒤 안내 ---
 {%- if has_config %}
         Note "다음: {{ app_name }} init 으로 설정 파일($(Join-Path $env:APPDATA '{{ app_name }}\config.yaml'))을 만들고 고친 뒤 {{ app_name }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}"
 {%- endif %}
+        # --- 앱 고유 끝 ---
         while ($Error.Count -gt $errorBase) { $Error.RemoveAt(0) }
         if ($ScriptPath) { exit 0 }
     } finally {

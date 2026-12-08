@@ -423,6 +423,7 @@ def test_service_run_repeats_and_writes_health_file(
     rc = main([*RUN, "--health-check", "--health-file", str(health)])
     payload = json.loads(capsys.readouterr().out)
     assert payload["health_file"] == str(health)
+    assert "ok" in payload and rc in (0, 1)  # 앱 판정이 실제로 이 파일로 결과를 냈는지
     if wiring_service_setup:  # 앱이 시험에서 정상 상태를 만들 수 있으면(기본)
         assert (rc, payload["ok"]) == (0, True)
 {%- endif %}

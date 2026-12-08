@@ -41,6 +41,7 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
 - `for_service=True` 는 서비스에 셸 환경변수가 없다는 뜻이다. 환경변수 없이도 읽히는지 같은 엄격한 검사를 이때 하고, 실패하면
   안내 문구(예 "password_file 사용")를 넣은 `e4cli.ConfigError` 를 낸다. 경고로만 알리려면 `launch_warnings` 를 쓴다.
 - 옛 서명(`for_service` 없는 `load_config`, 두 인자 `health_status`)도 그대로 불린다.
+- v0.1.1 부터 service·background 시작 전 검사 오류는 앱 오류 문구를 그대로 낸다(v0.1.0 의 "설정 검사 실패:" 접두어 없음).
 - `--help` 의 상태 파일·허용 초 기본값은 위 값을 반영한다.
 
 ## 시험 fixture

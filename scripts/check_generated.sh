@@ -178,6 +178,19 @@ check_one() {
   run_checks "$dest"
   echo "::endgroup::"
 
+  if grep -q '^has_service: true' "$dest/.copier-answers.yml"; then
+    echo "::group::[$combo] 앱 health_status 훅이 있어도 test_wiring 통과"
+    (
+      cd "$dest"
+      cli="src/demo_$combo/cli.py"
+      # 늘 비정상이라 답하는 훅: 기본 판정 시험이 훅을 끄지 않으면 실패함
+      printf '\n\ndef health_status(target, max_age):\n    return False, {"detail": "hook"}\n' >>"$cli"
+      .venv/bin/python -m pytest -q tests/test_wiring.py
+      git checkout -q -- "$cli"
+    )
+    echo "::endgroup::"
+  fi
+
   echo "::group::[$combo] wheel 이름과 설치 스크립트 패턴"
   (
     cd "$dest"

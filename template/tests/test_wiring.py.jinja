@@ -237,6 +237,13 @@ def test_service_install_rejects_bad_config_with_path(tmp_path: Path, capsys) ->
     assert str(cfg) in capsys.readouterr().err
 
 
+@pytest.fixture
+def default_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    """앱 health_status 훅을 끄고 기본 판정(상태 파일 갱신 시각)만 봄. 훅 시험은 따로."""
+    monkeypatch.setattr(_wiring, "_app_health_status", lambda: None)
+
+
+@pytest.mark.usefixtures("default_health")
 def test_health_check_passes_for_fresh_file(tmp_path: Path, capsys) -> None:
     health = tmp_path / "health.json"
     health.write_text("{}", encoding="utf-8")
@@ -244,6 +251,7 @@ def test_health_check_passes_for_fresh_file(tmp_path: Path, capsys) -> None:
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
+@pytest.mark.usefixtures("default_health")
 def test_health_check_fails_when_missing_or_stale(tmp_path: Path, capsys) -> None:
     health = tmp_path / "health.json"
     assert main([*RUN, "--health-check", "--health-file", str(health)]) == 1
@@ -259,6 +267,7 @@ def test_health_check_fails_when_missing_or_stale(tmp_path: Path, capsys) -> Non
     assert payload["age_seconds"] >= 120
 
 
+@pytest.mark.usefixtures("default_health")
 def test_health_env_file_and_max_age(tmp_path: Path, monkeypatch, capsys) -> None:
     health = tmp_path / "env-health.json"
     health.write_text("{}", encoding="utf-8")
@@ -294,7 +303,8 @@ def test_service_run_repeats_and_writes_health_file(tmp_path: Path) -> None:
     """서비스 본 동작이 _wiring.run_periodic 으로 돌아 상태 파일을 쓰고 --duration 에 끝남.
 
     has_service 를 켰는데 실패하면 cli.py 가 run_periodic 을 부르는지, config.py·예시 설정에
-    반복 주기(interval_seconds)가 있는지 본다(docs/setup.md "템플릿 갱신").
+    반복 주기(interval_seconds)가 있는지 본다(docs/setup.md "템플릿 갱신"). 본 동작에 필요한
+    시험용 환경변수는 conftest.py 의 _TEST_ENV 에 둔다.
     """
     health = tmp_path / "health.json"
     started = time.monotonic()

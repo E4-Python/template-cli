@@ -6,7 +6,7 @@
 #   - {{ app_name }}: https://github.com/{{ dist_repo }}, 의존 wheel: 아래 DIST_DEPS 목록의 배포 저장소
 #   - 기준 주소는 {{ env_prefix }}_DIST_URL·<의존 wheel 이름 대문자>_DIST_URL(예 E4CLI_DIST_URL,
 #     …/releases/download 에 해당, 뒤에 /<태그>/<파일> 을 붙임)로 덮어씀(시험·미러용)
-# - 이 스크립트를 파일(install.sh)로 실행했고 같은 폴더에 {{ package_name }} 와 목록의 의존 wheel 이 모두 있으면 받지 않고 그것을 씀
+# - 이 스크립트를 파일(install.sh)로 실행했고 같은 폴더에 {{ app_name | replace('-', '_') }} wheel 과 목록의 의존 wheel 이 모두 있으면 받지 않고 그것을 씀
 #   (오프라인 설치. 폴더에 두 OS wheel 이 섞여 있어도 현재 OS 용을 고름). `curl | bash`·`sh -s`·`bash -c` 실행은 늘 받음
 # - 의존 wheel({{ dist_deps | map(attribute='name') | join('·') }})은 PyPI 에서 받지 않는(동명 패키지 위험) 패키지라 반드시 로컬 wheel 경로로 설치
 # - 다시 실행하면 --reinstall 로 갱신. 돌던 서비스(systemd 사용자 유닛)는 멈췄다가 다시 시작,
@@ -24,7 +24,7 @@ set -eu
 # Release 첨부 때 CI(scripts/fill_install_tags.py)가 채움
 APP_TAG="__APP_TAG__"
 APP_DIST_URL="{{ "${" ~ env_prefix }}_DIST_URL:-https://github.com/{{ dist_repo }}/releases/download}"
-APP_GLOB='{{ package_name }}-*-cp315-cp315-*manylinux*x86_64*.whl'
+APP_GLOB='{{ app_name | replace('-', '_') }}-*-cp315-cp315-*manylinux*x86_64*.whl'
 # 의존 dist wheel 목록: 한 줄에 `<wheel 이름> <공개 배포 저장소> <태그>`(태그는 pyproject [tool.uv.sources] 의 고정 태그)
 DIST_DEPS="{% for d in dist_deps %}{{ d.name | replace('-', '_') }} {{ d.repo }}-dist __TAG_{{ d.name }}__{{ "\n" if not loop.last }}{% endfor %}"
 
@@ -146,7 +146,7 @@ main() {
   dep_wheels=""  # 의존 wheel 경로, 한 줄에 하나
   if [ -f "$0" ] && [ "$(basename -- "$0")" = install.sh ]; then
     dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-    app=$(pick "$dir" {{ package_name }}) || exit 1
+    app=$(pick "$dir" {{ app_name | replace('-', '_') }}) || exit 1
     while read -r wheel _repo _tag <&3; do
       [ -n "$wheel" ] && [ -n "$app" ] || continue
       w=$(pick "$dir" "$wheel") || exit 1

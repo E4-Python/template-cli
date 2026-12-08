@@ -4,13 +4,13 @@ _min_copier_version: "9.4"
 _subdirectory: template
 _templates_suffix: .jinja
 _answers_file: .copier-answers.yml
-# 앱 본체(처음 생성 뒤 앱이 다시 쓰는 파일)는 copier update 가 덮어쓰지 않는다
+# 앱 소유 파일: 처음 한 번만 만들고 copier update 가 덮어쓰지 않는다. 답에 따른 e4cli 배선은
+# 템플릿이 관리하는 src/<패키지>/_wiring.py·tests/test_wiring.py 에 있어 답을 바꾸면 update 가 다시 만든다.
 _skip_if_exists:
   - README.md
   - src/*/cli.py
   - src/*/config.py
   - src/*/config.example.yaml
-  - tests/conftest.py
   - tests/test_cli.py
 
 app_name:

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 템플릿을 조합별로 생성해 생성물 검사(ruff check·ruff format --check·pytest·셸 문법·워크플로 YAML)를 돌린다.
-# 사용: scripts/check_generated.sh [조합...]   조합: minimal config service docker(기본 전부)
+# 사용: scripts/check_generated.sh [조합...]   조합: minimal config service docker update(기본 전부)
+#   update: minimal 로 생성·커밋 → copier update -d has_config=true → -d has_service=true, 단계마다 배선·검사 확인
 # 환경 변수: CHECK_OUT(생성 폴더 루트, 기본 임시 폴더), PYTHON(기본 3.15), COPIER(기본 copier==9.19.1)
 # 토큰을 쓰지 않는다: e4cli 는 공개 배포 저장소(E4-Python/cli-base-dist) Release wheel 을
 # 생성물의 scripts/fetch_dist_wheels.py 가 SHA256SUMS 대조 뒤 받는다(비공개 git 의존을 받지 않음).
@@ -12,7 +13,7 @@ copier=${COPIER:-copier==9.19.1}
 out=${CHECK_OUT:-$(mktemp -d)}
 combos=("$@")
 [ "${1:-}" != --one ] || combos=()
-[ ${#combos[@]} -gt 0 ] || combos=(minimal config service docker)
+[ ${#combos[@]} -gt 0 ] || combos=(minimal config service docker update)
 
 answers() {
   case "$1" in
@@ -20,8 +21,73 @@ answers() {
     config) echo "has_config=true has_service=false has_docker=false" ;;
     service) echo "has_config=true has_service=true has_docker=false" ;;
     docker) echo "has_config=true has_service=true has_docker=true" ;;
-    *) echo "알 수 없는 조합: $1 (minimal·config·service·docker)" >&2; return 2 ;;
+    update) echo "has_config=false has_service=false has_docker=false" ;;
+    *) echo "알 수 없는 조합: $1 (minimal·config·service·docker·update)" >&2; return 2 ;;
   esac
+}
+
+git_ci() { git -c user.name=ci -c user.email=ci@example.com "$@"; }
+
+# 생성물 폴더를 git 으로 커밋하고 .venv 에 공개 배포 wheel·검사 도구·앱(-e) 설치
+install_env() {
+  (
+    cd "$1"
+    git init -q -b main
+    git_ci add -A
+    git_ci commit -q -m "chore: 생성"
+    uv venv -q --python "$python" .venv
+    python3 scripts/fetch_dist_wheels.py --platform linux --out wheels
+    uv pip install -q --python .venv/bin/python wheels/*.whl "pytest>=8.0" "ruff>=0.8" "pyyaml>=6.0"
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 uv pip install -q --python .venv/bin/python --no-deps -e .
+  )
+}
+
+run_checks() {
+  (
+    cd "$1"
+    .venv/bin/ruff check .
+    .venv/bin/ruff format --check .
+    .venv/bin/python -m pytest -q
+  )
+}
+
+# 답을 바꿔 update: 앱 소유 파일(cli.py 등)을 그대로 둬도 _wiring.py·test_wiring.py 가 다시 만들어져 배선이 바뀌는지
+check_update() {
+  local dest="$out/update" exe help
+  echo "::group::[update] minimal 생성·설치"
+  rm -rf "$dest"
+  uvx "$copier" copy --quiet --defaults --vcs-ref HEAD -d app_name=demo-update \
+    -d has_config=false -d has_service=false -d has_docker=false "$root" "$dest"
+  install_env "$dest"
+  exe="$dest/.venv/bin/demo-update"
+  help=$("$exe" --help)
+  if grep -q -- '--config' <<<"$help"; then echo "[update] minimal 인데 --config 가 있음" >&2; exit 1; fi
+  echo "::endgroup::"
+
+  local step
+  for step in has_config has_service; do
+    echo "::group::[update] copier update -d $step=true"
+    (cd "$dest" && uvx "$copier" update --quiet --defaults --vcs-ref HEAD -d "$step=true")
+    if (cd "$dest" && git status --porcelain | grep -E '\.rej$') ||
+      grep -rln '^<<<<<<< ' "$dest" --exclude-dir=.git --exclude-dir=.venv; then
+      echo "[update] $step: update 충돌" >&2
+      exit 1
+    fi
+    (cd "$dest" && git_ci add -A && git_ci commit -q -m "chore: $step 켬")
+    help=$("$exe" --help)
+    grep -q -- '--config' <<<"$help"
+    grep -qE '^\s+init\s' <<<"$help"
+    "$exe" init "$dest/init-check" >/dev/null
+    test -s "$dest/init-check/config.yaml"
+    rm -rf "$dest/init-check"
+    if [ "$step" = has_service ]; then
+      grep -qE '^\s+service\s' <<<"$help"
+      grep -q -- '--health-check' <<<"$help"
+    fi
+    run_checks "$dest"
+    echo "::endgroup::"
+  done
+  echo "[update] 통과"
 }
 
 check_one() {
@@ -74,30 +140,17 @@ check_one() {
   echo "::endgroup::"
 
   echo "::group::[$combo] 설치(공개 배포 wheel)"
-  (
-    cd "$dest"
-    git init -q -b main
-    git -c user.name=ci -c user.email=ci@example.com add -A
-    git -c user.name=ci -c user.email=ci@example.com commit -q -m "chore: 생성"
-    uv venv -q --python "$python" .venv
-    python3 scripts/fetch_dist_wheels.py --platform linux --out wheels
-    uv pip install -q --python .venv/bin/python wheels/*.whl "pytest>=8.0" "ruff>=0.8" "pyyaml>=6.0"
-    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 uv pip install -q --python .venv/bin/python --no-deps -e .
-  )
+  install_env "$dest"
   echo "::endgroup::"
 
   echo "::group::[$combo] ruff·pytest"
-  (
-    cd "$dest"
-    .venv/bin/ruff check .
-    .venv/bin/ruff format --check .
-    .venv/bin/python -m pytest -q
-  )
+  run_checks "$dest"
   echo "::endgroup::"
   echo "[$combo] 통과"
 }
 
 if [ "${1:-}" = --one ]; then
+  if [ "$2" = update ]; then check_update; exit 0; fi
   check_one "$2"  # 하위 프로세스: set -e 가 그대로 적용됨(if 조건 안의 함수 호출은 set -e 가 꺼짐)
   exit 0
 fi

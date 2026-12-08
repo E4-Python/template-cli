@@ -27,8 +27,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 LINUX_TAGS = "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64"
-APP_WHEEL = f"{{ package_name }}-1.0.0-cp315-cp315-{LINUX_TAGS}.whl"
-WIN_WHEEL = "{{ package_name }}-1.0.0-cp315-cp315-win_amd64.whl"
+APP_WHEEL = f"{{ app_name | replace('-', '_') }}-1.0.0-cp315-cp315-{LINUX_TAGS}.whl"
+WIN_WHEEL = "{{ app_name | replace('-', '_') }}-1.0.0-cp315-cp315-win_amd64.whl"
 APP_ENV = "{{ app_name | upper | replace('-', '_') }}_DIST_URL"
 # 의존 dist wheel(설치 스크립트 DIST_DEPS 순서): (배포 이름, wheel 이름)
 DEPS = [

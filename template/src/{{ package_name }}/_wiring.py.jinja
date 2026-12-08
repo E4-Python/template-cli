@@ -1,0 +1,275 @@
+"""e4cli 공통 틀 배선(template-cli 가 copier 답으로 만드는 파일, 손으로 고치지 않음).
+
+답(has_config={{ has_config | lower }}, has_service={{ has_service | lower }})에 따라 붙이는 것:
+- 공통: -v·로그·dry-run
+{%- if has_config %}
+- 설정: --config·설정 찾기·init
+{%- endif %}
+{%- if has_service %}
+- 서비스: service/background·--health-check·--duration
+{%- endif %}
+
+답을 바꾸려면 `copier update -d has_config=true` 처럼 다시 만든다.
+앱 옵션·본 동작은 cli.py 가 더한다.
+"""
+
+from __future__ import annotations
+
+import argparse
+{%- if has_service %}
+import json
+{%- endif %}
+import logging
+{%- if has_service %}
+import os
+import tempfile
+import time
+{%- endif %}
+from collections.abc import Callable, Sequence
+{%- if has_service %}
+from datetime import UTC, datetime
+from pathlib import Path
+{%- endif %}
+from typing import Any
+
+import e4cli
+
+APP = "{{ app_name }}"
+PACKAGE = "{{ package_name }}"
+DESCRIPTION = "{{ description }}"
+HAS_CONFIG = {{ has_config | string | title }}
+HAS_SERVICE = {{ has_service | string | title }}
+{%- if has_service %}
+HEALTH_FILE_NAME = "health.json"
+DEFAULT_HEALTH_MAX_AGE = 60.0
+{%- endif %}
+
+logger = logging.getLogger(PACKAGE)
+
+
+def _examples() -> list[str]:
+    lines = [
+{%- if has_config %}
+        f"  {APP} init                # 예시 설정으로 config.yaml 생성",
+        f"  {APP} --dry-run           # 읽은 설정 확인",
+        f"  {APP} --config config.yaml",
+{%- else %}
+        f"  {APP} --dry-run           # 실행 계획 확인",
+        f"  {APP}",
+{%- endif %}
+{%- if has_service %}
+        f"  {APP} service install --config config.yaml   # 상시 실행 등록",
+        f"  {APP} background start --config config.yaml  # 임시 실행",
+{%- endif %}
+    ]
+    return lines
+
+
+def _env_help() -> str:
+    parts = []
+{%- if has_config %}
+    parts.append(f"{'·'.join(e4cli.config_env_names(APP))}(= --config)")
+{%- endif %}
+{%- if has_service %}
+    parts.append("HEALTH_FILE(= --health-file)")
+{%- endif %}
+    parts.append("LOG_FILE(= --log-file), LOG_LEVEL(DEBUG·INFO·WARNING·ERROR, 기본 INFO)")
+    return "환경변수: " + ", ".join(parts)
+{%- if has_service %}
+
+
+def _positive_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"숫자 아님: {raw!r}") from None
+    if not value > 0:
+        raise argparse.ArgumentTypeError(f"0 보다 커야 함: {raw}")
+    return value
+
+
+def health_file(args: argparse.Namespace) -> Path:
+    """상태 파일 경로: --health-file > 환경변수 HEALTH_FILE > 사용자 상태 폴더의 health.json."""
+    if args.health_file is not None:
+        return args.health_file
+    env = os.environ.get("HEALTH_FILE")
+    return Path(env) if env else e4cli.user_state_dir(APP) / HEALTH_FILE_NAME
+
+
+def health_check(args: argparse.Namespace) -> tuple[bool, dict[str, Any]]:
+    """--health-check: 상태 파일이 --health-max-age 초 안에 갱신됐으면 정상."""
+    target = health_file(args)
+    try:
+        age = time.time() - target.stat().st_mtime
+    except OSError as exc:
+        return False, {"health_file": str(target), "error": exc.strerror or str(exc)}
+    return age <= args.health_max_age, {"health_file": str(target), "age_seconds": round(age, 1)}
+
+
+def write_health(target: Path, status: str) -> None:
+    """상태 파일을 원자적으로 갱신(같은 폴더 임시 파일 → 교체)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"status": status, "updated": datetime.now(UTC).isoformat(timespec="seconds")}
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def check_config_for_launch(config_path: Path, for_service: bool) -> list[str]:
+    """service·background 시작 전 설정 검사, 경고 목록 반환.
+
+    config.launch_warnings 가 있으면 불러 경고를 받는다.
+    """
+    from {{ package_name }} import config as app_config
+
+    try:
+        loaded = app_config.load_config(config_path)
+    except e4cli.ConfigError as exc:
+        raise e4cli.ConfigCheckError(f"설정 검사 실패: {exc}") from None
+    warn = getattr(app_config, "launch_warnings", None)
+    return list(warn(loaded, for_service)) if warn else []
+
+
+HOOKS = e4cli.AppHooks(
+    app=APP,
+    cli_module=f"{PACKAGE}.cli",
+    check_config=check_config_for_launch,
+    duration_flag="--duration",
+)
+
+
+def run_periodic(
+    args: argparse.Namespace, tick: Callable[[], None], interval_seconds: float
+) -> int:
+    """tick 을 interval_seconds 마다 반복하며 상태 파일 갱신, 정지 표지·--duration·Ctrl+C 까지."""
+    guard = e4cli.instance_guard(args)
+    target = health_file(args)
+    deadline = None if args.duration is None else time.monotonic() + args.duration
+    if guard:
+        guard.begin()
+    try:
+        while True:
+            tick()
+            write_health(target, "running")
+            wake = time.monotonic() + interval_seconds
+            while time.monotonic() < wake:
+                if guard and guard.stop_requested():
+                    logger.info("정지 요청 받음")
+                    return 0
+                if deadline is not None and time.monotonic() >= deadline:
+                    logger.info("--duration %g초 경과로 종료", args.duration)
+                    return 0
+                time.sleep(min(0.2, max(0.0, wake - time.monotonic())))
+    finally:
+        if guard:
+            guard.end()
+{%- endif %}
+
+
+def build_parser(
+    description: str | None = None, examples: Sequence[str] = ()
+) -> argparse.ArgumentParser:
+    """공통 옵션을 붙인 파서. 앱은 반환값에 자기 옵션을 더한다(examples 는 epilog 예시 줄)."""
+    lines = ["예시:", *_examples(), *(f"  {e}" for e in examples), _env_help()]
+    epilog = "\n".join(lines)
+    parser = e4cli.make_parser(APP, description=description or DESCRIPTION, epilog=epilog)
+{%- if has_config %}
+    names = "·".join(e4cli.config_env_names(APP))
+    e4cli.add_config(
+        parser,
+        APP,
+        help=f"YAML 설정 파일(없으면 환경변수 {names} → 사용자 설정 폴더의 config.yaml 순서)",
+    )
+{%- endif %}
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="실제 동작 없이 {% if has_config %}설정 검사 결과와 {% endif %}실행 계획 JSON 출력",
+    )
+{%- if has_service %}
+    parser.add_argument(
+        "--duration",
+        type=_positive_float,
+        default=None,
+        help="최대 실행 시간(초, 없으면 정지 요청·Ctrl+C 까지)",
+    )
+    e4cli.add_health(parser, health_check, help="상태 파일 갱신 시각 확인 후 종료")
+    parser.add_argument(
+        "--health-file",
+        type=Path,
+        default=None,
+        help="상태 파일 경로(기본 환경변수 HEALTH_FILE, 없으면 사용자 상태 폴더의 health.json)",
+    )
+    parser.add_argument(
+        "--health-max-age",
+        type=_positive_float,
+        default=DEFAULT_HEALTH_MAX_AGE,
+        help=f"상태 파일이 이 초 안에 갱신됐으면 정상(기본 {DEFAULT_HEALTH_MAX_AGE:g})",
+    )
+{%- endif %}
+    e4cli.add_logging(parser)
+    return parser
+
+
+def commands(parser: argparse.ArgumentParser) -> list[e4cli.Command]:
+    """답에 따른 하위 명령{% if has_config %}(init{% if has_service %}·service·background{% endif %}){% endif %}."""
+{%- if has_config %}
+    found = [
+        e4cli.init_command(
+            APP,
+            example=(PACKAGE, "config.example.yaml"),
+            next_steps=(f"{APP} --dry-run",{% if has_service %} f"{APP} service install"{% endif %}),
+        )
+    ]
+{%- else %}
+    found: list[e4cli.Command] = []
+{%- endif %}
+{%- if has_service %}
+    found.extend(e4cli.add_service(parser, HOOKS))
+{%- endif %}
+    return found
+
+
+def load_config(args: argparse.Namespace) -> Any:
+    """설정 읽기(config.load_config, 오류는 e4cli.ConfigError → 종료 코드 2).
+
+    설정 없는 답이면 None.
+    """
+{%- if has_config %}
+    from {{ package_name }} import config as app_config
+
+    loaded = app_config.load_config(args.config, args.config_source)
+    if args.config is None:
+        logger.info("설정 파일 없음: 기본값 사용")
+    else:
+        logger.info("설정 파일: %s (출처 %s)", args.config, args.config_source)
+    return loaded
+{%- else %}
+    return None
+{%- endif %}
+
+
+def dry_run_plan(args: argparse.Namespace, config: Any) -> dict[str, Any]:
+    """dry-run JSON 의 공통 부분(설정 파일 경로·출처와 읽은 설정). 앱이 항목을 더한다."""
+    plan: dict[str, Any] = {"ok": True, "dry_run": True}
+{%- if has_config %}
+    plan["config_file"] = (
+        None if args.config is None else {"path": str(args.config), "source": args.config_source}
+    )
+    plan["config"] = config.to_dict() if hasattr(config, "to_dict") else config
+{%- endif %}
+    return plan
+
+
+def run(
+    main: Callable[[argparse.Namespace], int],
+    parser: argparse.ArgumentParser,
+    argv: Sequence[str] | None = None,
+) -> int:
+    """e4cli.run 에 답에 따른 하위 명령을 붙여 실행."""
+    return e4cli.run(main, parser, commands=commands(parser), argv=argv)

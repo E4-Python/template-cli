@@ -54,7 +54,7 @@ iwr {{ url }}/releases/download/<태그>/install.ps1 -OutFile $env:TEMP\{{ app_n
 {% else %}
 `{{ app_name }} --help` 로 사용법을, `{{ app_name }} -v` 로 설치된 판을 봅니다(상세 로그는 `--verbose`).
 {% endif %}
-오프라인 설치는 설치 스크립트와 현재 OS 용 wheel {{ dist_deps | length + 1 }}개(`{{ package_name }}`, 공통 라이브러리
+오프라인 설치는 설치 스크립트와 현재 OS 용 wheel {{ dist_deps | length + 1 }}개(`{{ app_name | replace('-', '_') }}`, 공통 라이브러리
 {% for d in dist_deps %}[`{{ d.name | replace('-', '_') }}`](https://github.com/{{ d.repo }}-dist/releases){{ '·' if not loop.last }}{% endfor %})를
 한 폴더에 두고 스크립트를 파일로 실행합니다.
 

@@ -55,7 +55,7 @@ rm -rf "$www"
 for kind in good bad; do
   rec="$www/$kind/{{ app_name }}/$RELEASE_TAG"
   mkdir -p "$rec"
-  cp "$release"/{{ package_name }}-*.whl "$rec"/
+  cp "$release"/{{ app_name | replace('-', '_') }}-*.whl "$rec"/
   (cd "$rec" && sha256sum ./*.whl | sed 's#\./##' >SHA256SUMS)
   while read -r wheel tag; do
     dep="$www/$kind/$wheel/$tag"

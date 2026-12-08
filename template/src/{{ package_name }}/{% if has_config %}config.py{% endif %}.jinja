@@ -10,7 +10,7 @@ import e4cli
 import yaml
 
 
-# --- 앱 고유: 설정 항목(config.example.yaml 과 같이 고침) ---
+# 설정 항목은 config.example.yaml 과 같이 고친다
 @dataclass(frozen=True)
 class AppConfig:
     """검사를 마친 설정 값."""
@@ -47,7 +47,9 @@ def _parse(data: dict[str, Any]) -> AppConfig:
     return AppConfig(**values)
 
 
-# --- 앱 고유 끝 ---
+def launch_warnings(config: AppConfig, for_service: bool) -> list[str]:
+    """service·background 등록 전 경고(평문 비밀값, 네트워크 경로 등). _wiring 이 부름."""
+    return []
 
 
 def load_config(path: Path | None, source: str | None = None) -> AppConfig:

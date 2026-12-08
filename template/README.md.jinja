@@ -64,24 +64,10 @@ uv sync
 uv run ruff check . && uv run ruff format --check . && uv run pytest
 ```
 
-의존 dist wheel({{ dist_deps | map(attribute='name') | join('·') }})은 `pyproject.toml` 의 `[tool.uv.sources]` 에서 비공개 git 태그로 받는다.
+의존 dist wheel 은 `pyproject.toml` 의 `[tool.uv.sources]` 에서 비공개 git 태그로 받는다.
 배포 wheel 빌드와 설치 스크립트는 `release.yml` 이 공개 배포 저장소(`<소스 저장소>-dist`) 의 같은 태그 wheel 을 `SHA256SUMS` 대조 뒤 쓴다.
 
-## 새 저장소 체크리스트
+## 새 저장소 준비·템플릿 갱신
 
-생성 직후 한 번 한다.
-
-1. `git init -b main` 후 첫 커밋, GitHub 에 비공개 저장소를 만들어 push(이후로는 작업 브랜치 → PR).
-2. `git config core.hooksPath .githooks`.
-3. `uv lock` 으로 `uv.lock` 을 만들어 커밋한다(비공개 git 의존을 받으므로 `gh auth setup-git` 등 GitHub 자격 증명이 필요).
-4. 저장소 secret:
-{%- for d in dist_deps %}
-   - `{{ d.repo.split('/')[1] | upper | replace('-', '_') | replace('.', '_') }}_TOKEN`: `{{ d.repo }}` 읽기 토큰(CI 의 `uv sync`)
-{%- endfor %}
-   - `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY`: 배포 저장소 쓰기용 조직 GitHub App(E4-Actions `python-wheels` 의 "공개 배포" 참고)
-5. 공개 배포 저장소 `{{ dist_repo }}` 를 만들고(E4-Actions `scripts/create_dist_repo.py`) GitHub App 설치 대상에 추가한다.
-   README 원본은 이 저장소의 `dist/README.md`.
-6. `src/{{ package_name }}` 와 테스트의 `# --- 앱 고유` 구간을 채운다. 그 밖의 템플릿 파일을 고쳐야 하면 template-cli 에 먼저 반영한다.
-7. 첫 정식판은 `release.yml` 수동 실행(`dry_run` 으로 먼저 확인).
-
-템플릿 갱신은 `uvx copier update`(template-cli 태그 기준)로 받고 충돌은 `# --- 앱 고유` 구간 밖에서만 생기게 유지한다.
+생성 직후 할 일과 저장소 secret 목록은 [`docs/setup.md`](docs/setup.md) 에 있다(template-cli 가 관리하는 문서라 의존 dist wheel 이나
+답을 바꿔 `copier update` 하면 함께 갱신된다).

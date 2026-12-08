@@ -4,7 +4,7 @@
 #   - {{ app_name }}: https://github.com/{{ dist_repo }}, 의존 wheel: 아래 $DistDeps 목록의 배포 저장소
 #   - 기준 주소는 환경변수 {{ app_name | upper | replace('-', '_') }}_DIST_URL·<의존 wheel 이름 대문자>_DIST_URL(예 E4CLI_DIST_URL,
 #     …/releases/download 에 해당, 뒤에 /<태그>/<파일> 을 붙임)로 덮어씀(시험·미러용)
-# - 이 스크립트를 파일(-File)로 실행했고 같은 폴더에 {{ package_name }} 와 목록의 의존 wheel 이 모두 있으면 받지 않고 그것을 씀
+# - 이 스크립트를 파일(-File)로 실행했고 같은 폴더에 {{ app_name | replace('-', '_') }} wheel 과 목록의 의존 wheel 이 모두 있으면 받지 않고 그것을 씀
 #   (오프라인 설치. 폴더에 두 OS wheel 이 섞여 있어도 현재 OS 용을 고름)
 # - 의존 wheel({{ dist_deps | map(attribute='name') | join('·') }})은 PyPI 에서 받지 않는(동명 패키지 위험) 패키지라 반드시 로컬 wheel 경로로 설치
 # - 다시 실행하면 --reinstall 로 갱신. 돌던 서비스(작업 스케줄러 \{{ app_name }}\)는 정지 표지로 멈췄다가
@@ -41,7 +41,7 @@
         # Release 첨부 때 CI(scripts/fill_install_tags.py)가 채움
         $AppTag = '__APP_TAG__'
         $AppDistUrl = if ($env:{{ app_name | upper | replace('-', '_') }}_DIST_URL) { $env:{{ app_name | upper | replace('-', '_') }}_DIST_URL } else { 'https://github.com/{{ dist_repo }}/releases/download' }
-        $AppGlob = '{{ package_name }}-*-cp315-cp315-win_amd64.whl'
+        $AppGlob = '{{ app_name | replace('-', '_') }}-*-cp315-cp315-win_amd64.whl'
         # 의존 dist wheel 목록: wheel 이름·공개 배포 저장소·태그(태그는 pyproject [tool.uv.sources] 의 고정 태그)
         $DistDeps = @(
 {%- for d in dist_deps %}
@@ -179,7 +179,7 @@
             if ([IO.Path]::GetFullPath($dir).TrimEnd('\') -ieq $tempDir) {
                 Note "스크립트 폴더가 TEMP 라 폴더 wheel 을 쓰지 않고 받음: $dir"
             } else {
-                $app = Select-Wheel $dir '{{ package_name }}'
+                $app = Select-Wheel $dir '{{ app_name | replace('-', '_') }}'
                 if ($app) {
                     foreach ($dep in $DistDeps) {
                         $w = Select-Wheel $dir $dep.Wheel

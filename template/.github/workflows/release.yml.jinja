@@ -45,8 +45,8 @@
       # 정식판 Release 를 공개 배포 저장소로 복사(첨부는 아래 패턴마다 정확히 하나, SHA256SUMS 는 제외하고 복사 쪽이 만듦)
       dist_repo: {{ dist_repo }}
       dist_expect: |
-        {{ package_name }}-*-win_amd64.whl
-        {{ package_name }}-*-manylinux*_x86_64.whl
+        {{ app_name | replace('-', '_') }}-*-win_amd64.whl
+        {{ app_name | replace('-', '_') }}-*-manylinux*_x86_64.whl
         install.sh
         install.ps1
 {%- if has_config %}

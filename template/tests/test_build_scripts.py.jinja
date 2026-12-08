@@ -66,9 +66,9 @@ def test_normalize_platform(bw: ModuleType, platform: str, tag: str) -> None:
 
 def test_check_outputs_requires_one_cp_wheel(bw: ModuleType) -> None:
     """앱 wheel 정확히 1개(의존 dist wheel 은 그 저장소 Release), python 태그 일치."""
-    good = [Path("{{ package_name }}-0.6.1-cp315-cp315-win_amd64.whl")]
+    good = [Path("{{ app_name | replace('-', '_') }}-0.6.1-cp315-cp315-win_amd64.whl")]
     assert bw.check_outputs(good, "cp315") == []
-    leftover = [*good, Path("{{ package_name }}-0.6.1-py3-none-any.whl")]
+    leftover = [*good, Path("{{ app_name | replace('-', '_') }}-0.6.1-py3-none-any.whl")]
     problems = bw.check_outputs(leftover, "cp315")
     assert len(problems) == 2  # 개수 + 태그
 

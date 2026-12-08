@@ -270,6 +270,8 @@ def run(
     main: Callable[[argparse.Namespace], int],
     parser: argparse.ArgumentParser,
     argv: Sequence[str] | None = None,
+    *,
+    redact: Callable[[str], str] | None = None,
 ) -> int:
-    """e4cli.run 에 답에 따른 하위 명령을 붙여 실행."""
-    return e4cli.run(main, parser, commands=commands(parser), argv=argv)
+    """e4cli.run 에 답에 따른 하위 명령을 붙여 실행(redact: 오류 메시지의 비밀값 가림 함수)."""
+    return e4cli.run(main, parser, commands=commands(parser), argv=argv, redact=redact)

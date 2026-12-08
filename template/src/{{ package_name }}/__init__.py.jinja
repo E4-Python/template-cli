@@ -1,0 +1,8 @@
+"""{{ description }}"""
+
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("{{ app_name }}")
+except PackageNotFoundError:  # 설치 없이 소스만 import 한 경우
+    __version__ = "0.0.0"

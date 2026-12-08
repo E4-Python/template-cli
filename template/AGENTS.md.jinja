@@ -1,0 +1,17 @@
+# AGENTS.md
+
+{{ description }}. e4cli 기반 배포용 CLI 프로그램 저장소(`E4-Python/template-cli` 로 생성).
+
+- 배포 방식: {% if has_docker %}`docker-image` (`Dockerfile` 로 이미지 빌드·태그 푸시)와 {% endif %}`wheel` (Cython wheel Release, 정식판은 공개 `{{ dist_repo }}` 로 복사)
+- CLI 공통 틀(`-v`·종료 코드{% if has_config %}·설정 찾기·`init`{% endif %}·로그{% if has_service %}·service/background{% endif %})은 e4cli 부품을 쓰고 프로그램이 다시 만들지 않는다.
+  공통 변경은 cli-base(라이브러리)나 template-cli(저장소 골격)에 먼저 하고 `copier update` 로 받는다.
+- 브랜치는 main 하나와 짧은 작업 브랜치다. 검사(`ruff check`·`ruff format --check`·`pytest`) 통과 시 작업 브랜치를 push 해 PR 을
+  만들고 CI 통과 뒤 squash 병합한다(main 직접 push 금지). PR 제목은 Conventional Commits 다.
+- main 직접 push 는 `.githooks/pre-push` 가 막는다(무료 요금제라 브랜치 보호를 못 쓴다). clone 마다 한 번 `git config core.hooksPath .githooks` 를 설정한다(clone 의 공용 config 라 모든 worktree 에 적용된다). hook 을 `--no-verify` 로 건너뛰지 않는다.
+- 판은 저장소에 적지 않는다. 정식판은 `release.yml` 수동 실행(`dry_run` 으로 먼저 확인), 개발판(wheel Release{% if has_docker %}·GHCR 이미지{% endif %})은 main 병합마다 자동이다.
+{%- if has_docker %}
+- 이미지 `docker build` 는 `ARG VERSION`(계산한 판)을 받는다. `scripts/fill_install_tags.py` 는 `--tag` 필수.
+{%- else %}
+- `scripts/fill_install_tags.py` 는 `--tag` 필수.
+{%- endif %}
+- 템플릿에서 온 파일은 `# --- 앱 고유` 표지 구간만 앱에 맞게 고친다(그 밖을 고치면 `copier update` 가 충돌한다).

@@ -1,0 +1,312 @@
+{%- set dist_names = dist_deps | map(attribute='name') | join('·') -%}
+{%- set dist_repos = [] -%}
+{%- for d in dist_deps %}{% set _ = dist_repos.append(d.repo ~ '-dist') %}{% endfor -%}
+{%- set image = 'ghcr.io/' ~ (dist_repo.split('/')[0] | lower) ~ '/' ~ app_name -%}
+{%- macro wheels_common() %}
+      python_version: '3.15'
+      uv_version: '0.13.13'
+      build_script: scripts/build_cython_wheels.py
+      packages: {{ package_name }} {{ dist_deps | map(attribute='name') | map('replace', '-', '_') | join(' ') }}
+      # 플랫폼마다 {{ app_name }} wheel 1개(의존 dist wheel 은 만들지 않고 시험용으로만 받음)
+      wheels_per_platform: 1
+      # --- 앱 고유: wheel 시험 마커·추가 파일·설치 인자(pytest_marker_linux·pytest_marker_windows·pytest_extra_files·install_args) ---
+      # --- 앱 고유 끝 ---
+      # 의존 dist wheel({{ dist_names }})을 이 OS 용으로 공개 배포 저장소에서 받아 wheels/ 에 둔다(토큰 없음)
+      pre_build: |
+        if [ "$RUNNER_OS" = Windows ]; then plat=windows; else plat=linux; fi
+        python scripts/fetch_dist_wheels.py --platform "$plat" --out wheels
+      smoke_command: |
+        if [ "$RUNNER_OS" = Windows ]; then exe="$VENV_BIN/{{ app_name }}.exe"; else exe="$VENV_BIN/{{ app_name }}"; fi
+        "$exe" --help > /dev/null
+        # --- 앱 고유: 설치본 스모크(설정 없이 도는 dry-run) ---
+        "$exe" --dry-run > /dev/null
+        # --- 앱 고유 끝 ---
+      # 설치 스크립트 2회(설치·갱신) + 설치된 판 확인
+      post_install: bash scripts/ci_post_install.sh
+{%- endmacro %}
+{%- macro release_dist() %}
+      # 판을 채운 설치 스크립트{% if has_config %}와 예시 설정{% endif %}을 Release 에 첨부. 배포 저장소 main 전용 첨부 둘(BOM 을 뗀 install-iex.ps1, dist-README.md)도 함께
+      prepare_assets: |
+        python scripts/fill_install_tags.py --out "$ASSET_DIR" --tag "$RELEASE_TAG"
+{%- if has_config %}
+        cp src/{{ package_name }}/config.example.yaml "$ASSET_DIR"/
+{%- endif %}
+        cp dist/README.md "$ASSET_DIR/dist-README.md"
+      attach_files: |
+        assets/install.sh
+        assets/install.ps1
+        assets/install-iex.ps1
+{%- if has_config %}
+        assets/config.example.yaml
+{%- endif %}
+        assets/dist-README.md
+      # 정식판 Release 를 공개 배포 저장소로 복사(첨부는 아래 패턴마다 정확히 하나, SHA256SUMS 는 제외하고 복사 쪽이 만듦)
+      dist_repo: {{ dist_repo }}
+      dist_expect: |
+        {{ package_name }}-*-win_amd64.whl
+        {{ package_name }}-*-manylinux*_x86_64.whl
+        install.sh
+        install.ps1
+{%- if has_config %}
+        config.example.yaml
+{%- endif %}
+      # 배포 저장소 main 에 둘 첨부(staging 에 한 커밋 → smoke 성공 뒤 main 승격). dist_expect 밖 둘은 브랜치 전용(배포 Release 에는 안 올림)
+      #  - install-iex.ps1=install.ps1: PS 5.1 irm | iex 는 BOM 문자를 첫 줄 명령으로 읽어 main 에는 BOM 없는 사본
+      dist_branch_files: install.sh install-iex.ps1=install.ps1{% if has_config %} config.example.yaml{% endif %} dist-README.md=README.md
+      # 배포 저장소 staging 에서 토큰 없이 한 줄 설치(Linux·Windows 러너). 성공해야 main 으로 승격
+      #  - DIST_STAGING_URL = raw/<staging 커밋 sha>(사용자 주소 raw/main 과 같은 경로): curl | bash, irm | iex(PS 5.1·pwsh)
+      #  - DIST_TAG_URL = 그 태그의 Release 다운로드 폴더(판 고정 설치): curl | bash, iwr → -File 한 번
+      #  - DIST_STAGING_URL 이 없으면(옛 판 재복사, staging 미변경) Release 경로만, Windows 는 두 PowerShell 모두
+      dist_smoke: |
+        set -euo pipefail
+        # 설치 스크립트가 uv 를 ~/.local/bin 등에 깔므로 PATH 에 넣고, exe 위치는 uv tool dir --bin 으로 찾음(없을 때만 ~/.local/bin)
+        export PATH="$HOME/.local/bin:$PATH"
+        staging="${DIST_STAGING_URL:-}"
+        exe=""
+        # 설치 뒤 exe 경로를 정하고 --help 확인
+        check_exe() {
+          bin=$(uv tool dir --bin 2>/dev/null | tr -d '\r') || bin=""
+          [ -n "$bin" ] || bin="$HOME/.local/bin"
+          exe="$bin/{{ app_name }}$1"
+          [ -f "$exe" ] || { echo "설치된 $exe 없음" >&2; exit 1; }
+          "$exe" --help > /dev/null
+        }
+        # 회차마다 이전 exe 를 지워 이번 회차 설치가 만든 것만 확인
+        clear_exe() { [ -z "$exe" ] || rm -f "$exe"; }
+        if [ "$RUNNER_OS" = Windows ]; then
+          export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+          if [ -n "$staging" ]; then
+            for ps in powershell pwsh; do
+              clear_exe
+              # iex 뒤 부른 세션의 $Error 가 비어야 함(BOM 등으로 스크립트 일부가 명령으로 읽히면 남음)
+              if out=$("$ps" -NoProfile -Command '$Error.Clear(); irm "$env:DIST_STAGING_URL/install.ps1" | iex; if ($Error.Count -ne 0) { [Console]::Error.WriteLine("iex 뒤 남은 오류 " + $Error.Count + " 개"); $Error | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }' 2>&1); then rc=0; else rc=$?; fi
+              printf '%s\n' "$out"
+              [ "$rc" -eq 0 ] || { echo "$ps irm | iex 설치 실패(종료 코드 $rc)" >&2; exit 1; }
+              # pipefail 아래 printf | grep -q 는 grep 이 먼저 끝나면 SIGPIPE 로 실패할 수 있어 case 로 봄
+              case "$out" in *'is not recognized'*) echo "$ps iex 출력에 'is not recognized' 있음" >&2; exit 1 ;; esac
+              check_exe .exe
+            done
+            file_shells=powershell
+          else
+            file_shells="powershell pwsh"
+          fi
+          for ps in $file_shells; do
+            clear_exe
+            "$ps" -NoProfile -Command 'iwr "$env:DIST_TAG_URL/install.ps1" -OutFile $env:TEMP\{{ app_name }}-install.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-install.ps1 }'
+            check_exe .exe
+          done
+        else
+          if [ -n "$staging" ]; then
+            curl -fsSL "$staging/install.sh" | bash
+            check_exe ""
+            clear_exe
+          fi
+          curl -fsSL "$DIST_TAG_URL/install.sh" | bash
+          check_exe ""
+        fi
+      release_notes: Cython 확장 모듈 wheel(Python 3.15, Windows·Linux)과 설치 스크립트{% if has_config %}·예시 설정{% endif %}. 같은 파일이 공개 배포 저장소 {{ dist_repo }} 에도 복사됨(의존 wheel 은 설치 스크립트가 공개 {{ dist_repos | join('·') }} 에서 받음). 설치는 배포 저장소 README 의 한 줄 설치 참고
+{%- endmacro -%}
+# 릴리스 입구. 판은 저장소에 적지 않고 커밋 기록(vX.Y.Z 태그 + Conventional Commits)으로 계산한다.
+#  - main push: 개발판 wheel 을 프리릴리스 `X.Y.Z.devN-g<sha>` 로{% if has_docker %}, 이미지를 GHCR `<label>`·`edge` 로{% endif %} 올리고 오래된 개발판을 정리
+#  - v* 태그 push: 정식판 wheel 을 Release 에{% if has_docker %}, 이미지를 GHCR `vX.Y.Z`·`sha-<7>` 로{% endif %} 올림
+#  - 수동 실행: cut-release 로 다음 정식판 태그를 달고(dry_run=false) 같은 실행에서 정식판을 빌드. 기본은 dry_run
+# PR 의 린트·시험·wheel 빌드 확인은 ci.yml 이 맡는다(여기서는 아무것도 올리지 않음).
+# 의존 dist wheel({{ dist_names }})은 빌드·시험용으로 공개 배포 저장소(<소스 저장소>-dist) Release 에서 SHA256SUMS 대조 뒤
+# 토큰 없이 받는다(목록·태그는 pyproject [tool.uv.sources] 한 곳, scripts/fetch_dist_wheels.py).
+# 정식판 Release 는 공개 배포 저장소 {{ dist_repo }} 로 복사된다(시크릿 DIST_APP_ID·DIST_APP_PRIVATE_KEY, 조직 GitHub App). 설치 스크립트는 거기서 로그인 없이 받는다(한 줄 설치 주소는 그 저장소 main 의 raw 파일, smoke 통과 뒤 승격).
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: true 면 태그 없이 다음 판만 출력
+        type: boolean
+        default: true
+
+# 기본은 소스 읽기만. Release·태그·이미지·정리 잡만 호출 쪽에서 필요한 권한을 준다
+permissions:
+  contents: read
+
+# 같은 ref 의 실행이 겹치지 않게 차례로(진행 중 실행은 취소하지 않음)
+concurrency:
+  group: release-{% raw %}${{ github.ref }}{% endraw %}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+{%- raw %}
+      sha: ${{ steps.v.outputs.sha }}
+      label: ${{ steps.v.outputs.label }}
+      python: ${{ steps.v.outputs.python }}
+      is_release: ${{ steps.v.outputs.is_release }}
+{%- endraw %}
+    steps:
+      # 판 계산은 전체 기록과 태그가 필요
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        uses: E4-Actions/workflows/actions/version@v1
+
+  dev:
+    name: dev wheels
+    needs: version
+    if: github.ref == 'refs/heads/main'
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    permissions:
+      contents: write
+    with:
+{%- raw %}
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.python }}
+      channel: dev
+      release_tag: ${{ needs.version.outputs.label }}
+{%- endraw %}
+{{- wheels_common() }}
+      # 판을 채운 설치 스크립트{% if has_config %}와 예시 설정{% endif %}을 Release 에 첨부
+      prepare_assets: |
+        python scripts/fill_install_tags.py --out "$ASSET_DIR" --tag "$RELEASE_TAG"
+{%- if has_config %}
+        cp src/{{ package_name }}/config.example.yaml "$ASSET_DIR"/
+{%- endif %}
+      attach_files: |
+        assets/install.sh
+        assets/install.ps1
+{%- if has_config %}
+        assets/config.example.yaml
+{%- endif %}
+      release_notes: 개발판 Cython 확장 모듈 wheel(Python 3.15, Windows·Linux)과 설치 스크립트{% if has_config %}·예시 설정{% endif %}. 쓰는 쪽은 정식 vX.Y.Z Release 를 쓸 것
+{%- if has_docker %}
+
+  dev-image:
+    name: dev image
+    needs: [version, dev]
+    uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    with:
+{%- raw %}
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.python }}
+      label: ${{ needs.version.outputs.label }}
+{%- endraw %}
+      channel: dev
+      image: {{ image }}
+      # 컴파일 산출물(.so)에 tests 실행(push 전)
+      test_target: test
+      verify_command: bash scripts/ci_verify_image.sh "$IMAGE_TAG" {% raw %}${{ needs.version.outputs.python }}{% endraw %}
+{%- endif %}
+
+  prune:
+    name: prune dev
+    needs: [dev{% if has_docker %}, dev-image{% endif %}]
+    uses: E4-Actions/workflows/.github/workflows/prune-dev.yml@v1
+    permissions:
+      contents: write
+      packages: write
+    with:
+      keep: 5
+      dry_run: false
+{%- if has_docker %}
+      image: {{ image }}
+      owner_type: orgs
+{%- endif %}
+
+  tagged:
+    name: release wheels (tag)
+    needs: version
+    if: startsWith(github.ref, 'refs/tags/v') && needs.version.outputs.is_release == 'true'
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    permissions:
+      contents: write
+    secrets:
+{%- raw %}
+      dist_app_id: ${{ secrets.DIST_APP_ID }}
+      dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
+    with:
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.python }}
+      channel: release
+      release_tag: ${{ github.ref_name }}
+{%- endraw %}
+{{- wheels_common() }}
+{{- release_dist() }}
+{%- if has_docker %}
+
+  tagged-image:
+    name: release image (tag)
+    needs: [version, tagged]
+    uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    with:
+{%- raw %}
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.python }}
+      label: ${{ needs.version.outputs.label }}
+{%- endraw %}
+      channel: release
+      image: {{ image }}
+      # 컴파일 산출물(.so)에 tests 실행(push 전)
+      test_target: test
+      verify_command: bash scripts/ci_verify_image.sh "$IMAGE_TAG" {% raw %}${{ needs.version.outputs.python }}{% endraw %}
+{%- endif %}
+
+  cut:
+    if: github.event_name == 'workflow_dispatch'
+    uses: E4-Actions/workflows/.github/workflows/cut-release.yml@v1
+    permissions:
+      contents: write
+    with:
+      dry_run: {% raw %}${{ inputs.dry_run }}{% endraw %}
+
+  cut-build:
+    name: release wheels (cut)
+    needs: cut
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run == false
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    permissions:
+      contents: write
+    secrets:
+{%- raw %}
+      dist_app_id: ${{ secrets.DIST_APP_ID }}
+      dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
+    with:
+      ref: ${{ needs.cut.outputs.sha }}
+      version: ${{ needs.cut.outputs.version }}
+      channel: release
+      release_tag: ${{ needs.cut.outputs.tag }}
+{%- endraw %}
+{{- wheels_common() }}
+{{- release_dist() }}
+{%- if has_docker %}
+
+  cut-image:
+    name: release image (cut)
+    needs: [cut, cut-build]
+    uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    with:
+{%- raw %}
+      ref: ${{ needs.cut.outputs.sha }}
+      version: ${{ needs.cut.outputs.version }}
+      label: ${{ needs.cut.outputs.tag }}
+{%- endraw %}
+      channel: release
+      image: {{ image }}
+      # 컴파일 산출물(.so)에 tests 실행(push 전)
+      test_target: test
+      verify_command: bash scripts/ci_verify_image.sh "$IMAGE_TAG" {% raw %}${{ needs.cut.outputs.version }}{% endraw %}
+{%- endif %}

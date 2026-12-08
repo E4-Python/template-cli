@@ -1,0 +1,87 @@
+{%- set env_prefix = app_name | upper | replace('-', '_') -%}
+# {{ app_name }}
+
+{{ description }}.
+
+e4cli(`E4-Python/cli-base`) 기반 CLI 프로그램이다. 저장소 골격은 `E4-Python/template-cli` 에서 생성했다(`.copier-answers.yml`).
+
+## 설치
+
+정식판은 공개 배포 저장소 [{{ dist_repo }}](https://github.com/{{ dist_repo }}) 의 설치 스크립트로 설치한다(로그인 불필요).
+
+```bash
+curl -fsSL https://github.com/{{ dist_repo }}/raw/main/install.sh | bash
+```
+
+```powershell
+irm https://github.com/{{ dist_repo }}/raw/main/install.ps1 | iex
+```
+
+## 사용
+
+```bash
+{{ app_name }} -v                 # 설치된 판
+{{ app_name }} --help
+{%- if has_config %}
+{{ app_name }} init               # 사용자 설정 폴더에 config.yaml 생성
+{{ app_name }} --dry-run          # 읽은 설정·출처 확인
+{{ app_name }} --config config.yaml
+{%- else %}
+{{ app_name }} --dry-run
+{{ app_name }}
+{%- endif %}
+{%- if has_service %}
+{{ app_name }} service install    # 상시 실행 등록(Linux systemd 사용자 유닛, Windows 작업 스케줄러)
+{{ app_name }} background start   # 임시 백그라운드 실행
+{{ app_name }} --health-check     # 상태 파일 갱신 시각 확인
+{%- endif %}
+```
+{%- if has_config %}
+
+설정 파일은 `--config` → 환경변수 `{{ env_prefix }}_CONFIG`·`CONFIG_FILE` → 사용자 설정 폴더(Linux `~/.config/{{ app_name }}/config.yaml`,
+Windows `%APPDATA%\{{ app_name }}\config.yaml`) 순서로 찾는다. 예시는 `src/{{ package_name }}/config.example.yaml`.
+{%- endif %}
+
+종료 코드: 0 성공, 1 실행 실패, 2 사용법·설정 오류, 130 중단(Ctrl+C).
+{%- if has_docker %}
+
+## 이미지
+
+```bash
+docker build --build-arg VERSION=0.0.0.dev0 -t {{ app_name }}:dev .
+docker build --target test -t {{ app_name }}:test .   # 컴파일 산출물(.so) 시험
+docker run --rm {{ app_name }}:dev --dry-run
+```
+
+개발판·정식판 이미지는 `release.yml` 이 GHCR(`ghcr.io/{{ dist_repo.split('/')[0] | lower }}/{{ app_name }}`)에 올린다.
+{%- endif %}
+
+## 개발
+
+```bash
+git config core.hooksPath .githooks   # clone 마다 한 번(main 직접 push 차단)
+uv sync
+uv run ruff check . && uv run ruff format --check . && uv run pytest
+```
+
+의존 dist wheel({{ dist_deps | map(attribute='name') | join('·') }})은 `pyproject.toml` 의 `[tool.uv.sources]` 에서 비공개 git 태그로 받는다.
+배포 wheel 빌드와 설치 스크립트는 `release.yml` 이 공개 배포 저장소(`<소스 저장소>-dist`) 의 같은 태그 wheel 을 `SHA256SUMS` 대조 뒤 쓴다.
+
+## 새 저장소 체크리스트
+
+생성 직후 한 번 한다.
+
+1. `git init -b main` 후 첫 커밋, GitHub 에 비공개 저장소를 만들어 push(이후로는 작업 브랜치 → PR).
+2. `git config core.hooksPath .githooks`.
+3. `uv lock` 으로 `uv.lock` 을 만들어 커밋한다(비공개 git 의존을 받으므로 `gh auth setup-git` 등 GitHub 자격 증명이 필요).
+4. 저장소 secret:
+{%- for d in dist_deps %}
+   - `{{ d.repo.split('/')[1] | upper | replace('-', '_') | replace('.', '_') }}_TOKEN`: `{{ d.repo }}` 읽기 토큰(CI 의 `uv sync`)
+{%- endfor %}
+   - `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY`: 배포 저장소 쓰기용 조직 GitHub App(E4-Actions `python-wheels` 의 "공개 배포" 참고)
+5. 공개 배포 저장소 `{{ dist_repo }}` 를 만들고(E4-Actions `scripts/create_dist_repo.py`) GitHub App 설치 대상에 추가한다.
+   README 원본은 이 저장소의 `dist/README.md`.
+6. `src/{{ package_name }}` 와 테스트의 `# --- 앱 고유` 구간을 채운다. 그 밖의 템플릿 파일을 고쳐야 하면 template-cli 에 먼저 반영한다.
+7. 첫 정식판은 `release.yml` 수동 실행(`dry_run` 으로 먼저 확인).
+
+템플릿 갱신은 `uvx copier update`(template-cli 태그 기준)로 받고 충돌은 `# --- 앱 고유` 구간 밖에서만 생기게 유지한다.

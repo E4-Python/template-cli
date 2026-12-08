@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# docker-image 재사용 워크플로의 verify_command 훅(push 전 이미지 검증).
+# 사용: bash scripts/ci_verify_image.sh <이미지 태그> <기대 파이썬 판>
+# 비 root·소스 누출·심볼·docstring·기동·패키지 판을 확인하고 하나라도 어긋나면 1 로 끝난다(push 하지 않음).
+set -eu
+
+image=$1
+expect=$2
+site=/opt/venv/lib/python3.15/site-packages
+# .so 로만 들어가야 하는 패키지(프로그램 + 비공개 라이브러리 {{ dist_deps | map(attribute='name') | join('·') }})
+pkgs="{{ package_name }} {{ dist_deps | map(attribute='name') | map('replace', '-', '_') | join(' ') }}"
+
+# 비 root 로 실행되는지
+uid=$(docker run --rm --entrypoint id "$image" -u)
+echo "실행 UID=$uid"
+[ "$uid" != "0" ] || { echo "root 로 실행됨" >&2; exit 1; }
+
+for pkg in $pkgs; do
+  leaked=$(docker run --rm --entrypoint sh "$image" -c \
+    'find "$1" -type f \( -name "*.py" -o -name "*.c" -o -name "*.pyc" -o -name "*.pyi" \) -print' _ "$site/$pkg")
+  if [ -n "$leaked" ]; then echo "소스 누출: $leaked" >&2; exit 1; fi
+  n=$(docker run --rm --entrypoint sh "$image" -c 'ls "$1"/*.so | wc -l' _ "$site/$pkg")
+  echo "$pkg 확장 모듈 ${n}개"
+  [ "$n" -gt 0 ]
+done
+# git 의존성 설치 출처(비공개 저장소 주소, direct_url.json)가 남지 않아야 함
+origin=$(docker run --rm --entrypoint sh "$image" -c \
+  'grep -r -l -F{% for d in dist_deps %} -e "{{ d.repo }}"{% endfor %} /opt/venv || true')
+if [ -n "$origin" ]; then echo "비공개 저장소 주소 남음: $origin" >&2; exit 1; fi
+
+# 런타임 이미지에 binutils 가 없어 .so 를 러너로 꺼내 검사한다
+cid=$(docker create "$image")
+work=$(mktemp -d)
+for pkg in $pkgs; do docker cp "$cid:$site/$pkg" "$work/$pkg"; done
+docker rm "$cid" >/dev/null
+fail=0
+for so in "$work"/*/*.so; do
+  if readelf -S "$so" | grep -qE '\.symtab|\.debug_'; then echo "심볼·디버그 섹션 남음: $so" >&2; fail=1; fi
+  # nm 은 심볼이 없으면 stderr 로 알리고 0 으로 끝난다
+  out=$(nm "$so" 2>&1 || true)
+  case "$out" in *"no symbols"*) ;; *) echo "nm 심볼 남음: $so" >&2; fail=1 ;; esac
+done
+# 원본 docstring 의 특징 문장(e4cli cli.py, src/{{ package_name }}/cli.py)
+# --- 앱 고유: 앱·의존 라이브러리 docstring 의 특징 문장 ---
+for phrase in '모든 프로그램에 붙는 필수 부분' '본 동작(e4cli.run 이 로그'; do
+# --- 앱 고유 끝 ---
+  if grep -a -r -F -q "$phrase" "$work"; then echo "docstring 남음: $phrase" >&2; fail=1; fi
+done
+rm -rf "$work"
+[ "$fail" -eq 0 ] || exit 1
+
+# 기동 시험
+docker run --rm "$image" --help >/dev/null
+# --- 앱 고유: 이미지 기동 스모크 ---
+docker run --rm "$image" --dry-run >/dev/null
+# --- 앱 고유 끝 ---
+
+# 이미지 안 패키지 판이 계산한 판과 같아야 함(.git 없이 빌드하므로 build-arg 가 반영됐는지 확인)
+got=$(docker run --rm --entrypoint python "$image" -c \
+  'from importlib.metadata import version; print(version("{{ app_name }}"))')
+echo "{{ app_name }} 판 $got (기대 $expect)"
+[ "$got" = "$expect" ] || { echo "이미지 안 {{ app_name }} 판 불일치: $got != $expect" >&2; exit 1; }

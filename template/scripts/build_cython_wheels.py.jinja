@@ -1,0 +1,308 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = "==3.15.*"
+# dependencies = [
+#     "cython==3.3.2",
+#     "setuptools==84.2.1",
+#     "wheel==0.48.0",
+# ]
+# ///
+"""{{ app_name }} 를 Cython 확장 모듈만 담은 플랫폼 wheel 1개로 빌드.
+
+- 의존 wheel({{ dist_deps | map(attribute='name') | join('·') }})은 만들지 않음: 공개 배포 저장소(<저장소>-dist) Release 에서 받음
+  (scripts/fetch_dist_wheels.py)
+
+- 단계: uv build --wheel → wheel unpack → compile_package(소스 삭제, Linux strip) →
+  Root-Is-Purelib: false → wheel pack → wheel tags --remove(cpXY-cpXY-<플랫폼>)
+- 제3자 의존성은 넣지 않음: 설치할 때 PyPI 에서 받음
+- 결과는 stdout JSON, 진행은 stderr. 실패하면 종료 코드 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from compile_package import (  # noqa: E402 같은 폴더 모듈(경로 추가 뒤 import)
+    BUILD_ARTIFACT_SUFFIXES,
+    EXTENSION_SUFFIXES,
+    SOURCE_SUFFIXES,
+    compile_packages,
+    result_ok,
+)
+
+log = logging.getLogger("build_cython_wheels")
+
+# (dist 이름, import 이름)
+TARGET = ("{{ app_name }}", "{{ package_name }}")
+# 비공개 의존성 저장소 주소: wheel 안에 남으면 실패
+FORBIDDEN_TEXT = ({% for d in dist_deps %}"{{ d.repo }}"{{ "," if loop.length == 1 else ("" if loop.last else ", ") }}{% endfor %})
+COMMAND_TIMEOUT = 600
+_CREDENTIAL_RE = re.compile(r"://[^/@\s]+@")
+
+
+def redact(text: str) -> str:
+    """주소 안 자격 증명(``https://user:token@``)을 ``***`` 로 가림."""
+    return _CREDENTIAL_RE.sub("://***@", text)
+
+
+def interpreter_tags() -> tuple[str, str, str]:
+    """현재 인터프리터의 (python 태그, abi 태그, 플랫폼 태그)."""
+    python_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    abi_tag = python_tag + ("t" if sysconfig.get_config_var("Py_GIL_DISABLED") else "")
+    return python_tag, abi_tag, normalize_platform(sysconfig.get_platform())
+
+
+def normalize_platform(platform: str) -> str:
+    """sysconfig 플랫폼 이름 → wheel 플랫폼 태그(``linux-x86_64`` → ``linux_x86_64``)."""
+    return platform.replace("-", "_").replace(".", "_")
+
+
+def run(cmd: list[str], *, cwd: Path | None = None) -> str:
+    """외부 명령 실행. 실패하면 자격 증명을 가린 stderr 로 RuntimeError."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=COMMAND_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"명령 실행 실패: {Path(cmd[0]).name}: {type(exc).__name__}") from None
+    if proc.returncode != 0:
+        tail = redact((proc.stderr or proc.stdout).strip())[-2000:]
+        raise RuntimeError(f"명령 실패({proc.returncode}): {' '.join(cmd[:3])} …\n{tail}")
+    return proc.stdout
+
+
+def uv_executable() -> str:
+    """uv 실행 파일(``uv run`` 이 넘기는 UV 환경변수 우선)."""
+    found = os.environ.get("UV") or shutil.which("uv")
+    if not found:
+        raise RuntimeError("uv 찾기 실패: PATH 에 uv 필요")
+    return found
+
+
+def build_wheel(project: Path, out_dir: Path) -> Path:
+    """uv build --wheel 로 일반(py3-none-any) wheel 하나 생성."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    run([uv_executable(), "build", "--wheel", "--quiet", "--out-dir", str(out_dir), str(project)])
+    wheels = sorted(out_dir.glob("*.whl"))
+    if len(wheels) != 1:
+        raise RuntimeError(f"wheel 빌드 결과 이상: {project.name} wheel {len(wheels)}개")
+    return wheels[0]
+
+
+def set_platlib(unpacked: Path) -> None:
+    """WHEEL 의 ``Root-Is-Purelib`` 를 false 로(확장 모듈은 platlib)."""
+    infos = list(unpacked.glob("*.dist-info"))
+    if len(infos) != 1:
+        raise RuntimeError(f"dist-info 찾기 실패: {unpacked.name} 후보 {len(infos)}개")
+    wheel_file = infos[0] / "WHEEL"
+    lines = wheel_file.read_text(encoding="utf-8").splitlines()
+    lines = [
+        "Root-Is-Purelib: false" if line.startswith("Root-Is-Purelib:") else line for line in lines
+    ]
+    wheel_file.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
+def wheel_cli(*args: str) -> str:
+    """현재 인터프리터의 wheel 명령 실행."""
+    return run([sys.executable, "-m", "wheel", *args])
+
+
+def compile_wheel(
+    wheel: Path, dist: str, package: str, work: Path, jobs: int, tags: tuple[str, str, str]
+) -> tuple[Path, dict[str, object]]:
+    """일반 wheel 하나를 확장 모듈 wheel 로 변환, (결과 wheel, 컴파일 결과) 반환."""
+    unpack_dir = work / "unpack"
+    pack_dir = work / "pack"
+    wheel_cli("unpack", "--dest", str(unpack_dir), str(wheel))
+    roots = [p for p in unpack_dir.iterdir() if p.is_dir()]
+    if len(roots) != 1:
+        raise RuntimeError(f"wheel 펼치기 결과 이상: {wheel.name} 폴더 {len(roots)}개")
+    root = roots[0]
+    [result] = compile_packages(root, [(package, dist)], jobs)
+    if not result_ok(result):
+        raise RuntimeError(f"{package} 컴파일 검사 실패: {json.dumps(result, ensure_ascii=False)}")
+    set_platlib(root)
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    wheel_cli("pack", "--dest-dir", str(pack_dir), str(root))
+    [packed] = sorted(pack_dir.glob("*.whl"))
+    python_tag, abi_tag, platform_tag = tags
+    # --remove: 원본(py3-none-any) 파일을 남기지 않음
+    wheel_cli(
+        "tags",
+        "--remove",
+        "--python-tag",
+        python_tag,
+        "--abi-tag",
+        abi_tag,
+        "--platform-tag",
+        platform_tag,
+        str(packed),
+    )
+    tagged = sorted(pack_dir.glob("*.whl"))
+    if len(tagged) != 1:
+        raise RuntimeError(f"태그 변경 결과 이상: {package} wheel {len(tagged)}개")
+    return tagged[0], result
+
+
+def inspect_wheel(path: Path, forbidden: list[str]) -> dict[str, object]:
+    """wheel 안 확장 모듈 수, 남은 소스·부산물, 금지 문자열 검사 결과."""
+    extensions: list[str] = []
+    leftovers: list[str] = []
+    hits: list[dict[str, str]] = []
+    encoded = [(text, text.encode("utf-8")) for text in forbidden if text]
+    with zipfile.ZipFile(path) as zf:
+        for name in zf.namelist():
+            if ".dist-info/" not in name and name.endswith(EXTENSION_SUFFIXES):
+                extensions.append(name)
+            elif name.endswith(SOURCE_SUFFIXES + BUILD_ARTIFACT_SUFFIXES):
+                leftovers.append(name)
+            data = zf.read(name)
+            hits.extend({"file": name, "text": t} for t, raw in encoded if raw in data)
+    return {
+        "file": path.name,
+        "extensions": len(extensions),
+        "leftovers": leftovers,
+        "forbidden_hits": hits,
+    }
+
+
+def check_outputs(wheels: list[Path], python_tag: str) -> list[str]:
+    """결과 wheel 단언: 정확히 1개, python 태그 일치."""
+    problems: list[str] = []
+    if len(wheels) != 1:
+        problems.append(f"wheel 수 {len(wheels)}개(기대 1개)")
+    for wheel in wheels:
+        parts = wheel.stem.split("-")
+        if len(parts) < 5 or parts[-3] != python_tag:
+            problems.append(f"python 태그 불일치: {wheel.name}")
+    return problems
+
+
+def replace_outputs(built: list[Path], out_dir: Path) -> list[Path]:
+    """--out 의 같은 배포 이전 wheel 을 지우고 새 wheel 로 교체."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for stale in out_dir.glob(f"{TARGET[0].replace('-', '_')}-*.whl"):
+        log.info("이전 wheel 삭제: %s", stale.name)
+        stale.unlink()
+    placed = []
+    for wheel in built:
+        target = out_dir / wheel.name
+        shutil.move(str(wheel), target)
+        placed.append(target)
+    return sorted(placed)
+
+
+def build_all(
+    project: Path, out_dir: Path, jobs: int, platform_tag: str | None
+) -> dict[str, object]:
+    """wheel 빌드·변환·검사 후 결과 사전 반환."""
+    python_tag, abi_tag, default_platform = interpreter_tags()
+    tags = (python_tag, abi_tag, platform_tag or default_platform)
+    dist, package = TARGET
+    with tempfile.TemporaryDirectory(prefix="cython-wheel-") as tmp:
+        work = Path(tmp)
+        log.info("%s 빌드", dist)
+        plain = build_wheel(project, work / "plain")
+        wheel, result = compile_wheel(plain, dist, package, work / "conv", jobs, tags)
+        # 빌드 위치·사용자 홈 절대 경로도 바이너리에 남으면 실패
+        forbidden = [*FORBIDDEN_TEXT, str(work), str(Path.home()), str(project)]
+        report = inspect_wheel(wheel, forbidden)
+        placed = replace_outputs([wheel], out_dir)
+    problems = check_outputs(placed, python_tag)
+    if not report["extensions"]:
+        problems.append(f"확장 모듈 없음: {report['file']}")
+    if report["leftovers"] or report["forbidden_hits"]:
+        problems.append(f"누출 검사 실패: {report['file']}")
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "python": sys.version.split()[0],
+        "tags": list(tags),
+        "out": str(out_dir),
+        "wheels": [report],
+        "packages": [result],
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """명령행 인자 정의."""
+    parser = argparse.ArgumentParser(
+        description="{{ app_name }} 를 Cython 확장 모듈 플랫폼 wheel 로 빌드",
+        epilog=(
+            "예: uv run --script scripts/build_cython_wheels.py --out dist/wheels\n"
+            "    (Windows PowerShell 도 같은 명령, MSVC Build Tools 필요)\n"
+            "종료 코드: 0 성공, 1 실패, 2 사용법 오류"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--out", type=Path, default=Path("dist/wheels"), help="출력 폴더(기본 dist/wheels)"
+    )
+    parser.add_argument(
+        "--project",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="프로젝트 루트(기본: 이 스크립트의 상위 폴더)",
+    )
+    parser.add_argument(
+        "--platform-tag", help="wheel 플랫폼 태그 직접 지정(기본: 현재 인터프리터 플랫폼)"
+    )
+    parser.add_argument(
+        "-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1), help="병렬 빌드 수"
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """빌드 실행 후 결과 JSON 출력."""
+    args = build_parser().parse_args(argv)
+    if args.jobs < 1:
+        print("--jobs 는 1 이상", file=sys.stderr)
+        return 2
+    project = args.project.resolve()
+    if not (project / "pyproject.toml").is_file():
+        print(f"프로젝트 확인 실패: {project / 'pyproject.toml'} 없음", file=sys.stderr)
+        return 2
+    try:
+        result = build_all(project, args.out.resolve(), args.jobs, args.platform_tag)
+    except (RuntimeError, ValueError, OSError) as exc:
+        log.error("wheel 빌드 실패: %s", redact(str(exc)))
+        return 1
+    json.dump(result, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+    return 0 if result["ok"] else 1
+
+
+def _utf8_streams() -> None:
+    """표준 스트림과 자식 파이썬 출력 UTF-8 고정(로캘 기본 인코딩 의존 방지)."""
+    os.environ["PYTHONIOENCODING"] = "utf-8"
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+if __name__ == "__main__":
+    _utf8_streams()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr)
+    sys.exit(main())

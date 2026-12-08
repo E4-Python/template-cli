@@ -1,0 +1,13 @@
+# PR 제목이 Conventional Commits 인지 검사(squash 커밋 제목 = PR 제목 = 다음 판 계산 근거)
+name: pr-title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  title:
+    uses: E4-Actions/workflows/.github/workflows/pr-title.yml@v1

@@ -1,0 +1,423 @@
+﻿# {{ app_name }} 설치(Windows x64): wheel 로 uv tool 설치, {{ app_name }} 를 PATH 에 등록
+# - wheel: 공개 배포 저장소 Release 에서 로그인 없이 HTTPS 로 받음(아래 판 고정).
+#   SHA256SUMS 를 먼저 받아 현재 OS 용 wheel 줄이 정확히 하나인지 보고, wheel 을 받은 뒤 sha256 대조(다르면 삭제·실패)
+#   - {{ app_name }}: https://github.com/{{ dist_repo }}, 의존 wheel: 아래 $DistDeps 목록의 배포 저장소
+#   - 기준 주소는 환경변수 {{ app_name | upper | replace('-', '_') }}_DIST_URL·<의존 wheel 이름 대문자>_DIST_URL(예 E4CLI_DIST_URL,
+#     …/releases/download 에 해당, 뒤에 /<태그>/<파일> 을 붙임)로 덮어씀(시험·미러용)
+# - 이 스크립트를 파일(-File)로 실행했고 같은 폴더에 {{ package_name }} 와 목록의 의존 wheel 이 모두 있으면 받지 않고 그것을 씀
+#   (오프라인 설치. 폴더에 두 OS wheel 이 섞여 있어도 현재 OS 용을 고름)
+# - 의존 wheel({{ dist_deps | map(attribute='name') | join('·') }})은 PyPI 에서 받지 않는(동명 패키지 위험) 패키지라 반드시 로컬 wheel 경로로 설치
+# - 다시 실행하면 --reinstall 로 갱신. 돌던 서비스(작업 스케줄러 \{{ app_name }}\)는 정지 표지로 멈췄다가
+#   다시 시작, 백그라운드 실행은 정지(다시 시작은 사용자). 실행 중이면 파일 잠금으로 설치 실패하기 때문
+# 한 줄 설치(배포 저장소 main 의 이 파일. raw 응답이 charset=utf-8 이라 PS 5.1 irm 도 한글을 UTF-8 로 풂):
+#   irm https://github.com/{{ dist_repo }}/raw/main/install.ps1 | iex
+#   (옛 Windows 는 앞에 [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; 를 붙임)
+# UTF-8 BOM: 파일 실행용(PS 5.1 -File 은 BOM 없는 UTF-8 을 CP949 로 읽어 한글 주석이 다음 줄을 삼킴). irm | iex 로는
+#   PS 5.1 이 BOM 문자를 첫 줄 명령 이름으로 읽어 오류가 나므로, main 에는 BOM 을 뗀 사본(fill_install_tags.py 의 install-iex.ps1)을 둠
+#   파일로 실행할 때는 Release 첨부 install.ps1(BOM 있음)을 씀. main 의 install.ps1 은 irm | iex 전용
+#   (BOM 없음: 한글 Windows PS 5.1 에서 파일로 실행하면 파싱 오류)
+# 판 고정 설치: 배포 저장소 Release 의 install.ps1 을 파일로 받아 실행
+#   iwr https://github.com/{{ dist_repo }}/releases/download/<태그>/install.ps1 -OutFile $env:TEMP\{{ app_name }}-install.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-install.ps1 }
+# 자동으로 받거나 바꾸는 것(실행 직전 stderr 에 한 줄씩 알림):
+# - uv 가 없으면 공식 설치 스크립트(https://astral.sh/uv/install.ps1) 실행
+# - uv 가 정식 Python 3.15 를 모르면 uv 갱신(uv self update → winget upgrade → pip install -U uv 순)
+# - uv 관리형 정식 Python 3.15 다운로드(프리릴리스 3.15.0b1 등이 있어도 정식판을 받아 씀:
+#   wheel 이 정식판 기준이라 프리릴리스 위에서는 출력 없이 죽음, 종료 코드 -1073741819)
+# 사용: .\install.ps1  (실행 정책에 막히면 powershell -ExecutionPolicy Bypass -File .\install.ps1)
+# 종료 코드: 0 성공, 1 실패(irm | iex 실행은 exit 대신 예외로 끝냄: exit 이면 부른 창이 닫힘)
+# 파일 실행 여부는 블록 인자 ScriptPath(파일로 읽은 스크립트 블록의 File)로 판정: irm | iex 는 $null
+# - 블록 안에서만 변수·함수·$ErrorActionPreference 를 두어 iex 를 부른 세션에 남기지 않음
+# - 끝까지 받은 뒤에만 블록이 파싱·실행되어 받다 끊긴 스크립트가 반쯤 실행되지 않음
+& {
+    param([string]$ScriptPath)
+    # iex 실행은 $Error 가 부른 세션 것이라, 성공 때 이 블록이 남긴 처리된 오류(SilentlyContinue 조회 등)를 지움
+    $errorBase = $Error.Count
+    $ErrorActionPreference = 'Stop'
+    # 콘솔 출력 인코딩은 프로세스 전역이라, iex 실행이면 끝날 때(성공·실패 모두) 부른 창의 값으로 되돌림
+    $oldOutputEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    try {
+
+        # Release 첨부 때 CI(scripts/fill_install_tags.py)가 채움
+        $AppTag = '__APP_TAG__'
+        $AppDistUrl = if ($env:{{ app_name | upper | replace('-', '_') }}_DIST_URL) { $env:{{ app_name | upper | replace('-', '_') }}_DIST_URL } else { 'https://github.com/{{ dist_repo }}/releases/download' }
+        $AppGlob = '{{ package_name }}-*-cp315-cp315-win_amd64.whl'
+        # 의존 dist wheel 목록: wheel 이름·공개 배포 저장소·태그(태그는 pyproject [tool.uv.sources] 의 고정 태그)
+        $DistDeps = @(
+{%- for d in dist_deps %}
+            @{ Wheel = '{{ d.name | replace('-', '_') }}'; Repo = '{{ d.repo }}-dist'; Tag = '__TAG_{{ d.name }}__' }{{ ',' if not loop.last }}
+{%- endfor %}
+        )
+        $TaskPath = '\{{ app_name }}\'
+        $StateDir = Join-Path $env:LOCALAPPDATA '{{ app_name }}'
+        # 블록 안 상태(함수가 고쳐 쓰는 값). $script: 는 iex 때 부른 세션의 범위라 쓰지 않음
+        # - StoppedTasks: 설치 전에 멈춘 작업 이름(실패해도 다시 시작)
+        # - DownloadDir: 받은 wheel 임시 폴더(성공·실패 모두에서 지움)
+        $state = @{ StoppedTasks = @(); DownloadDir = $null }
+
+        function Restart-StoppedTasks {
+            $names = $state.StoppedTasks
+            $state.StoppedTasks = @()
+            foreach ($name in $names) {
+                [Console]::Error.WriteLine("서비스 다시 시작: $name")
+                try {
+                    Start-ScheduledTask -TaskPath $TaskPath -TaskName $name
+                } catch {
+                    [Console]::Error.WriteLine("서비스 다시 시작 실패: $name ($($_.Exception.Message))")
+                }
+            }
+        }
+
+        function Remove-Download {
+            if ($state.DownloadDir) {
+                Remove-Item -LiteralPath $state.DownloadDir -Recurse -Force -ErrorAction SilentlyContinue
+                $state.DownloadDir = $null
+            }
+        }
+
+        function Fail([string]$Message) {
+            [Console]::Error.WriteLine($Message)
+            Remove-Download
+            Restart-StoppedTasks
+            if ($ScriptPath) { exit 1 }
+            # iex 실행: 예외로 끝내야 powershell -Command "irm … | iex" 의 종료 코드가 0 이 아님(return 이면 0)
+            throw $Message
+        }
+
+        # 표준 오류에 쓰는 외부 명령을 조용히 실행하고 종료 코드만 반환(Windows PowerShell 5.1 의 Stop 예외 회피)
+        function Invoke-Quiet([scriptblock]$Block) {
+            $old = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { & $Block *> $null } finally { $ErrorActionPreference = $old }
+            return $LASTEXITCODE
+        }
+
+        function Note([string]$Message) {
+            [Console]::Error.WriteLine($Message)
+        }
+
+        if (($AppTag + (($DistDeps | ForEach-Object { $_.Tag }) -join '')).Contains('__')) {
+            Fail "판 정보 없음(자리표시 미치환): 배포 저장소의 install.ps1 사용(irm https://github.com/{{ dist_repo }}/raw/main/install.ps1 | iex)"
+        }
+
+        if (-not [Environment]::Is64BitOperatingSystem) {
+            Fail '지원하지 않는 플랫폼: Windows x64 만 지원'
+        }
+
+        # 폴더에서 패키지의 Windows wheel 하나(없으면 $null, 둘 이상이면 오류)
+        function Select-Wheel([string]$Folder, [string]$Name) {
+            $found = @(Get-ChildItem -LiteralPath $Folder -File -Filter "$Name-*-cp315-cp315-win_amd64.whl")
+            if ($found.Count -gt 1) {
+                Fail "$Name Windows wheel 선택 실패: $($found.Count) 개 발견(정확히 1개 필요, 폴더 $Folder)"
+            }
+            if ($found.Count -eq 0) { return $null }
+            return $found[0].FullName
+        }
+
+        # URL 을 파일로 받음(실패하면 예외). 옛 PowerShell 은 TLS 1.2 를 직접 켜야 함
+        function Get-RemoteFile([string]$Url, [string]$OutFile) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 900
+        }
+
+        # SHA256SUMS(`<해시64>  <파일명>` 줄, 파일명 앞 `*` 허용)에서 패턴에 맞는 줄이 정확히 하나일 때 @{Hash; Name}
+        function Select-SumsEntry([string]$SumsFile, [string]$Pattern) {
+            $found = @()
+            $lines = @(Get-Content -LiteralPath $SumsFile -Encoding UTF8)
+            foreach ($line in $lines) {
+                if ($line -notmatch '^(\S+)\s+\*?(.+?)\s*$') { continue }
+                $hash = $Matches[1]
+                $name = $Matches[2]
+                if ($name -match '[\\/]' -or $name -notlike $Pattern) { continue }
+                if ($hash -notmatch '^[0-9A-Fa-f]{64}$') { Fail "SHA256SUMS 형식 오류: 해시가 64자리 16진수 아님($name)" }
+                $found += @{ Hash = $hash.ToLowerInvariant(); Name = $name }
+            }
+            if ($found.Count -ne 1) { Fail "SHA256SUMS 에서 $Pattern 에 맞는 줄 $($found.Count) 개(정확히 1개 필요, 읽은 줄 $($lines.Count) 개, 첫 줄 '$($lines | Select-Object -First 1)')" }
+            return $found[0]
+        }
+
+        # 의존 wheel 의 기준 주소(<wheel 이름 대문자>_DIST_URL 환경변수가 있으면 그것)
+        function Get-DistUrl($Dep) {
+            $override = [Environment]::GetEnvironmentVariable($Dep.Wheel.ToUpperInvariant() + '_DIST_URL')
+            if ($override) { return $override }
+            return "https://github.com/$($Dep.Repo)/releases/download"
+        }
+
+        # SHA256SUMS → wheel → sha256 대조 순으로 받아 wheel 경로 반환(불일치면 받은 파일 삭제·실패)
+        function Get-VerifiedWheel([string]$BaseUrl, [string]$Tag, [string]$Pattern, [string]$Folder) {
+            $base = "$BaseUrl/$Tag"
+            New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+            $sums = Join-Path $Folder 'SHA256SUMS'
+            try { Get-RemoteFile "$base/SHA256SUMS" $sums } catch {
+                Fail "SHA256SUMS 받기 실패: $base/SHA256SUMS(네트워크·판 태그 확인): $($_.Exception.Message)"
+            }
+            $entry = Select-SumsEntry $sums $Pattern
+            $path = Join-Path $Folder $entry.Name
+            try { Get-RemoteFile "$base/$($entry.Name)" $path } catch {
+                Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+                Fail "wheel 받기 실패: $base/$($entry.Name): $($_.Exception.Message)"
+            }
+            $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $entry.Hash) {
+                Remove-Item -LiteralPath $path -Force
+                Fail "sha256 불일치로 받은 파일 삭제: $($entry.Name)(기대 $($entry.Hash), 실제 $actual)"
+            }
+            Note "sha256 확인: $($entry.Name)"
+            return $path
+        }
+
+        # 파일(-File)로 실행했을 때만 같은 폴더의 wheel 을 씀(오프라인 설치, irm | iex 는 늘 받음). 판 고정 설치는 스크립트를
+        # %TEMP% 에 저장해 실행하므로 스크립트 폴더가 %TEMP% 자체면 거기 있는 wheel 을 믿지 않고 받음
+        # {{ app_name }} 와 목록의 의존 wheel 이 모두 폴더에 있어야 폴더 wheel 을 씀(하나라도 없으면 모두 받음)
+        $app = $null
+        $depWheels = @()
+        if ($ScriptPath) {
+            $dir = Split-Path -Parent $ScriptPath
+            # GetTempPath 는 TEMP 환경 변수가 없어도 예외 없이 임시 폴더를 돌려줌
+            $tempDir = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+            if ([IO.Path]::GetFullPath($dir).TrimEnd('\') -ieq $tempDir) {
+                Note "스크립트 폴더가 TEMP 라 폴더 wheel 을 쓰지 않고 받음: $dir"
+            } else {
+                $app = Select-Wheel $dir '{{ package_name }}'
+                if ($app) {
+                    foreach ($dep in $DistDeps) {
+                        $w = Select-Wheel $dir $dep.Wheel
+                        if (-not $w) { $app = $null; $depWheels = @(); break }
+                        $depWheels += $w
+                    }
+                }
+                if ($app) {
+                    Note "폴더 wheel 사용(해시 대조 없음): $(Split-Path -Leaf $app) 외 의존 wheel"
+                }
+            }
+        }
+        if (-not $app) {
+            $dl = Join-Path ([IO.Path]::GetTempPath()) ('{{ app_name }}-wheels-' + [guid]::NewGuid().ToString('N'))
+            $state.DownloadDir = $dl
+            Note "wheel 다운로드: $AppDistUrl/$AppTag"
+            $app = Get-VerifiedWheel $AppDistUrl $AppTag $AppGlob (Join-Path $dl 'app')
+            $depWheels = @()
+            foreach ($dep in $DistDeps) {
+                $url = Get-DistUrl $dep
+                Note "wheel 다운로드: $url/$($dep.Tag)"
+                $depWheels += Get-VerifiedWheel $url $dep.Tag "$($dep.Wheel)-*-cp315-cp315-win_amd64.whl" (Join-Path $dl $dep.Wheel)
+            }
+        }
+        # 의존 wheel 마다 --with <경로>
+        $withArgs = @()
+        foreach ($w in $depWheels) { $withArgs += '--with'; $withArgs += $w }
+        $names = @($app) + $depWheels | ForEach-Object { Split-Path -Leaf $_ }
+        Note "설치 대상: $($names -join ', ')"
+
+        # 이번 실행의 PATH 앞에 폴더 추가(사용자 PATH 영구 등록은 uv 설치 스크립트·uv tool update-shell 몫)
+        function Add-SessionPath([string]$Path) {
+            if ($Path -and (Test-Path -LiteralPath $Path)) {
+                $env:Path = "$Path;$env:Path"
+            }
+        }
+
+        function Find-Uv {
+            $cmd = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { return $cmd.Source }
+            return $null
+        }
+
+        # 1) uv 없음 → 공식 설치 스크립트
+        $uv = Find-Uv
+        if (-not $uv) {
+            Note 'uv 없음: 공식 설치 스크립트 실행(irm https://astral.sh/uv/install.ps1 | iex)'
+            & powershell -NoProfile -ExecutionPolicy Bypass -Command 'irm https://astral.sh/uv/install.ps1 | iex'
+            if ($LASTEXITCODE -ne 0) {
+                Fail "uv 설치 실패: 종료 코드 $LASTEXITCODE. https://docs.astral.sh/uv/getting-started/installation/ 참고"
+            }
+            foreach ($candidate in @($env:UV_INSTALL_DIR, $env:XDG_BIN_HOME, (Join-Path $env:USERPROFILE '.local\bin'))) {
+                Add-SessionPath $candidate
+            }
+            $uv = Find-Uv
+            if (-not $uv) {
+                Fail 'uv 설치 뒤에도 uv 를 찾지 못함: 새 PowerShell 창에서 다시 실행'
+            }
+        }
+        Note "uv 사용: $uv ($((& $uv --version) -join ' '))"
+
+        # 2) uv 가 아는 정식 3.15 판(프리릴리스 a·b·rc, freethreaded 제외) 중 가장 높은 판, 없으면 $null
+        function Get-Stable315([string]$UvPath) {
+            $lines = @(& $UvPath python list 3.15 --only-downloads --all-versions)
+            if ($LASTEXITCODE -ne 0) { return $null }
+            $best = $null
+            foreach ($line in $lines) {
+                if ($line -match '^cpython-3\.15\.(\d+)-') {
+                    $patch = [int]$Matches[1]
+                    if ($null -eq $best -or $patch -gt $best) { $best = $patch }
+                }
+            }
+            if ($null -eq $best) { return $null }
+            return "3.15.$best"
+        }
+
+        # uv PyPI 패키지로 설치된 uv 면 그 Python 경로(uv.find_uv_bin() 이 같은 파일), 아니면 $null
+        function Find-PipPython([string]$UvPath) {
+            $uvDir = Split-Path -Parent $UvPath
+            $candidates = @(
+                (Join-Path $uvDir 'python.exe'),
+                (Join-Path (Split-Path -Parent $uvDir) 'python.exe')
+            )
+            foreach ($py in $candidates) {
+                if (-not (Test-Path -LiteralPath $py)) { continue }
+                $found = & $py -c 'import uv; print(uv.find_uv_bin())' 2>$null
+                if ($LASTEXITCODE -eq 0 -and $found) {
+                    $a = [IO.Path]::GetFullPath(($found | Select-Object -Last 1).Trim())
+                    if ($a -ieq [IO.Path]::GetFullPath($UvPath)) { return $py }
+                }
+            }
+            return $null
+        }
+
+        $stable = Get-Stable315 $uv
+        if (-not $stable) {
+            Note "uv 가 정식 Python 3.15 를 모름(오래된 판): uv 갱신 시도"
+            $updated = $false
+            Note 'uv 갱신: uv self update'
+            & $uv self update
+            if ($LASTEXITCODE -eq 0) {
+                $updated = $true
+            } elseif ($uv -match '\\WinGet\\') {
+                Note 'uv 갱신: winget upgrade --id astral-sh.uv -e'
+                & winget upgrade --id astral-sh.uv -e --accept-source-agreements --accept-package-agreements
+                $updated = ($LASTEXITCODE -eq 0)
+            } else {
+                $py = Find-PipPython $uv
+                if ($py) {
+                    Note "uv 갱신: $py -m pip install -U uv"
+                    & $py -m pip install -U uv
+                    $updated = ($LASTEXITCODE -eq 0)
+                } else {
+                    Fail ("uv 갱신 실패: 설치 방식을 알 수 없음($uv). 설치한 도구로 갱신 뒤 다시 실행 " +
+                        '(예: scoop update uv, choco upgrade uv, 또는 https://docs.astral.sh/uv/getting-started/installation/)')
+                }
+            }
+            if (-not $updated) {
+                Fail "uv 갱신 실패($uv): 위 출력 확인 뒤 uv 를 최신판으로 갱신하고 다시 실행"
+            }
+            $uv = Find-Uv
+            $stable = Get-Stable315 $uv
+            if (-not $stable) {
+                Fail "uv 갱신 뒤에도 정식 Python 3.15 를 모름($uv, $((& $uv --version) -join ' ')): uv 최신판 필요"
+            }
+        }
+
+        # 3) 돌던 서비스 정지: 정지 표지 → 30초 대기 → 시간 초과 때만 프로세스 트리 강제 종료
+        #    ({{ app_name }} service stop 과 같은 순서. 이전 판에 그 명령이 없을 수 있어 직접 처리)
+        function Test-TaskRunning([string]$Name) {
+            $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $Name -ErrorAction SilentlyContinue
+            return ($t -and $t.State -eq 'Running')
+        }
+        $tasks = @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue)
+        foreach ($task in $tasks) {
+            if ($task.State -ne 'Running') { continue }
+            $name = $task.TaskName
+            Note "서비스 정지(설치 뒤 다시 시작): $name"
+            $marker = Join-Path $StateDir "service-$name.stop"
+            New-Item -ItemType File -Path $marker -Force | Out-Null
+            $deadline = (Get-Date).AddSeconds(30)
+            while ((Test-TaskRunning $name) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            if (Test-TaskRunning $name) {
+                Note "서비스 정지 시간 초과: $name 강제 종료"
+                $run = Join-Path $StateDir "service-$name.run.json"
+                if (Test-Path -LiteralPath $run) {
+                    $procId = (Get-Content -LiteralPath $run -Raw -Encoding UTF8 | ConvertFrom-Json).pid
+                    if ($procId) { Invoke-Quiet { taskkill /PID $procId /T /F } | Out-Null }
+                }
+                Stop-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
+            $state.StoppedTasks += $name
+        }
+        $oldExe = Join-Path ((& $uv tool dir --bin) | Out-String).Trim() '{{ app_name }}.exe'
+        if ((Test-Path -LiteralPath $oldExe) -and (Test-Path -Path (Join-Path $StateDir 'background-*.json'))) {
+            Note '백그라운드 실행 정지(설치 뒤 {{ app_name }} background start 로 다시 시작)'
+            if ((Invoke-Quiet { & $oldExe background stop }) -ne 0) {
+                Note '백그라운드 정지 실패: {{ app_name }} background status 확인'
+            }
+        }
+
+        # 4) 관리형 정식판 확보 후 그 판으로 설치(프리릴리스·시스템 Python 이 골라지지 않게 판·관리형 지정)
+        Note "Python $stable 다운로드·설치(uv 관리형, 이미 있으면 건너뜀)"
+        & $uv python install $stable
+        if ($LASTEXITCODE -ne 0) {
+            Fail "Python $stable 설치 실패: 종료 코드 $LASTEXITCODE"
+        }
+        # --- 앱 고유: 설치 명령(추가 색인·overrides·--torch-backend 등이 필요하면 여기서) ---
+        & $uv tool install --reinstall --managed-python --python $stable $app @withArgs
+        $code = $LASTEXITCODE
+        # --- 앱 고유 끝 ---
+        if ($code -ne 0) {
+            Fail "uv tool install 실패: 종료 코드 $code"
+        }
+        Remove-Download
+
+        # 5) 설치 확인: 도구 venv 의 Python 이 정식판인지, 컴파일 모듈을 실제로 타는 dry-run 이 되는지
+        $toolDir = (& $uv tool dir).Trim()
+        $binDir = (& $uv tool dir --bin).Trim()
+        $toolPython = Join-Path $toolDir '{{ app_name }}\Scripts\python.exe'
+        $exe = Join-Path $binDir '{{ app_name }}.exe'
+
+        # 사용자 환경변수(CONFIG_FILE 등)를 뺀 자식 환경에서 실행. 이 셸의 환경은 바꾸지 않음
+        # 사용자 설정 폴더(init 이 만든 %APPDATA%\{{ app_name }}\config.yaml)도 읽지 않게 APPDATA 를 없는 폴더로 바꿈
+        function Invoke-Clean([string]$File, [string[]]$Arguments) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $File
+            $psi.Arguments = ($Arguments | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            # --- 앱 고유: 설치 확인에서 뺄 사용자 환경변수(앱이 읽는 설정 변수를 더함) ---
+            $pattern = '^(CONFIG_FILE|{{ app_name | upper | replace('-', '_') }}_CONFIG|LOG_LEVEL|LOG_FILE)$'
+            # --- 앱 고유 끝 ---
+            foreach ($name in @($psi.EnvironmentVariables.Keys)) {
+                if ($name -match $pattern) { $psi.EnvironmentVariables.Remove($name) }
+            }
+            $psi.EnvironmentVariables['PYTHONUTF8'] = '1'
+            $psi.EnvironmentVariables['APPDATA'] = Join-Path ([IO.Path]::GetTempPath()) ('{{ app_name }}-noconfig-' + [guid]::NewGuid().ToString('N'))
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $out = $p.StandardOutput.ReadToEndAsync()
+            $err = $p.StandardError.ReadToEndAsync()
+            $p.WaitForExit()
+            return @{ Code = $p.ExitCode; Out = $out.Result; Err = $err.Result }
+        }
+
+        if (-not (Test-Path -LiteralPath $toolPython)) {
+            Fail "설치 확인 실패: 도구 Python 없음($toolPython)"
+        }
+        $level = Invoke-Clean $toolPython @('-c', 'import sys; print(sys.version_info.releaselevel, sys.version.split()[0])')
+        $levelText = $level.Out.Trim()
+        if ($level.Code -ne 0 -or -not $levelText.StartsWith('final ')) {
+            Fail "설치 확인 실패: 도구 Python 이 정식판 아님 또는 실행 실패(출력 '$levelText', 종료 코드 $($level.Code)). install.ps1 다시 실행"
+        }
+        # --- 앱 고유: 설치 확인(컴파일 모듈을 실제로 타는 설정 없는 dry-run) ---
+        $dry = Invoke-Clean $exe @('--dry-run')
+        if ($dry.Code -ne 0) {
+            [Console]::Error.WriteLine($dry.Err)
+            Fail "설치 확인 실패: {{ app_name }} --dry-run 종료 코드 $($dry.Code)(Python $levelText). -1073741819 면 Python 판 불일치"
+        }
+        Note "설치 확인: Python $levelText, {{ app_name }} --dry-run 성공"
+        # --- 앱 고유 끝 ---
+        Restart-StoppedTasks
+
+        $onPath = ($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $binDir.TrimEnd('\') }
+        if ($onPath) {
+            Note '설치 완료: {{ app_name }} --help 로 확인'
+        } else {
+            Note "설치 완료. $binDir 가 PATH 에 없음: uv tool update-shell 실행 뒤 새 창에서 {{ app_name }} 사용"
+        }
+{%- if has_config %}
+        Note "다음: {{ app_name }} init 으로 설정 파일($(Join-Path $env:APPDATA '{{ app_name }}\config.yaml'))을 만들고 고친 뒤 {{ app_name }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}"
+{%- endif %}
+        while ($Error.Count -gt $errorBase) { $Error.RemoveAt(0) }
+        if ($ScriptPath) { exit 0 }
+    } finally {
+        # 파일 실행(-File)은 프로세스가 곧 끝나 되돌리지 않음(exit 경로·정리 순서 그대로)
+        if (-not $ScriptPath) { [Console]::OutputEncoding = $oldOutputEncoding }
+    }
+} ({ }.File)

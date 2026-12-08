@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# 템플릿을 조합별로 생성해 생성물 검사(ruff check·ruff format --check·pytest·셸 문법·워크플로 YAML)를 돌린다.
+# 사용: scripts/check_generated.sh [조합...]   조합: minimal config service docker(기본 전부)
+# 환경 변수: CHECK_OUT(생성 폴더 루트, 기본 임시 폴더), PYTHON(기본 3.15), COPIER(기본 copier==9.19.1)
+# 토큰을 쓰지 않는다: e4cli 는 공개 배포 저장소(E4-Python/cli-base-dist) Release wheel 을
+# 생성물의 scripts/fetch_dist_wheels.py 가 SHA256SUMS 대조 뒤 받는다(비공개 git 의존을 받지 않음).
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+python=${PYTHON:-3.15}
+copier=${COPIER:-copier==9.19.1}
+out=${CHECK_OUT:-$(mktemp -d)}
+combos=("$@")
+[ "${1:-}" != --one ] || combos=()
+[ ${#combos[@]} -gt 0 ] || combos=(minimal config service docker)
+
+answers() {
+  case "$1" in
+    minimal) echo "has_config=false has_service=false has_docker=false" ;;
+    config) echo "has_config=true has_service=false has_docker=false" ;;
+    service) echo "has_config=true has_service=true has_docker=false" ;;
+    docker) echo "has_config=true has_service=true has_docker=true" ;;
+    *) echo "알 수 없는 조합: $1 (minimal·config·service·docker)" >&2; return 2 ;;
+  esac
+}
+
+check_one() {
+  local combo=$1 dest="$out/$1" data=() kv
+  for kv in $(answers "$combo"); do data+=(-d "$kv"); done
+  echo "::group::[$combo] 생성"
+  rm -rf "$dest"
+  # 작업 트리(커밋 안 한 변경 포함)를 그대로 씀: --vcs-ref HEAD
+  uvx "$copier" copy --quiet --defaults --vcs-ref HEAD -d app_name="demo-$combo" "${data[@]}" "$root" "$dest"
+  echo "::endgroup::"
+
+  echo "::group::[$combo] 파일 구성"
+  (cd "$dest" && find . -path ./.git -prune -o -type f -print | sort)
+  local expect_docker=false
+  [ "$combo" = docker ] && expect_docker=true
+  if $expect_docker; then
+    test -f "$dest/Dockerfile" && test -f "$dest/.dockerignore" && test -f "$dest/scripts/ci_verify_image.sh"
+  else
+    test ! -e "$dest/Dockerfile" && test ! -e "$dest/scripts/ci_verify_image.sh"
+  fi
+  if [ "$combo" = minimal ]; then
+    test ! -e "$dest/src/demo_minimal/config.py" && test ! -e "$dest/src/demo_minimal/config.example.yaml"
+  fi
+  echo "::endgroup::"
+
+  echo "::group::[$combo] 정적 검사(셸 문법·워크플로 YAML)"
+  local f
+  for f in "$dest"/scripts/*.sh "$dest"/.githooks/pre-push; do
+    bash -n "$f"
+    # pre-push 는 git 이 넘기는 네 값을 다 읽어야 해서 안 쓰는 변수 경고(SC2034)만 뺌
+    if command -v shellcheck >/dev/null; then shellcheck -S warning -e SC2034 "$f"; fi
+  done
+  for f in "$dest"/.github/workflows/*.yml; do
+    uv run --quiet --no-project --with pyyaml python -c \
+      'import sys, yaml; yaml.safe_load(open(sys.argv[1], encoding="utf-8"))' "$f"
+  done
+  # Dockerfile 규칙 검사(빌드는 안 함: uv.lock 이 비공개 git 의존이라 생성 직후에는 못 만듦)
+  if [ -f "$dest/Dockerfile" ] && command -v docker >/dev/null; then
+    docker build --check "$dest"
+  fi
+  # 치환 안 된 jinja 문법(워크플로는 GitHub 식 ${{ }} 가 정상이라 {% {# 만), 원본 앱 이름이 남으면 실패
+  if grep -rnE '\{\{|\{%|(^|[^$])\{#' "$dest" --exclude-dir=.git --exclude-dir=.github ||
+    grep -rnE '\{%|\{#' "$dest/.github" ||
+    grep -rniE 'occupancy|rtsp.recorder|recorder_tag' "$dest" --exclude-dir=.git; then
+    echo "[$combo] 치환 안 된 템플릿 문법이나 원본 앱 이름이 남음" >&2
+    exit 1
+  fi
+  echo "::endgroup::"
+
+  echo "::group::[$combo] 설치(공개 배포 wheel)"
+  (
+    cd "$dest"
+    git init -q -b main
+    git -c user.name=ci -c user.email=ci@example.com add -A
+    git -c user.name=ci -c user.email=ci@example.com commit -q -m "chore: 생성"
+    uv venv -q --python "$python" .venv
+    python3 scripts/fetch_dist_wheels.py --platform linux --out wheels
+    uv pip install -q --python .venv/bin/python wheels/*.whl "pytest>=8.0" "ruff>=0.8" "pyyaml>=6.0"
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 uv pip install -q --python .venv/bin/python --no-deps -e .
+  )
+  echo "::endgroup::"
+
+  echo "::group::[$combo] ruff·pytest"
+  (
+    cd "$dest"
+    .venv/bin/ruff check .
+    .venv/bin/ruff format --check .
+    .venv/bin/python -m pytest -q
+  )
+  echo "::endgroup::"
+  echo "[$combo] 통과"
+}
+
+if [ "${1:-}" = --one ]; then
+  check_one "$2"  # 하위 프로세스: set -e 가 그대로 적용됨(if 조건 안의 함수 호출은 set -e 가 꺼짐)
+  exit 0
+fi
+
+failed=()
+for combo in "${combos[@]}"; do
+  answers "$combo" >/dev/null
+  if ! CHECK_OUT="$out" "$0" --one "$combo"; then
+    failed+=("$combo")
+    echo "[$combo] 실패" >&2
+  fi
+done
+echo "생성 폴더: $out"
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "실패 조합: ${failed[*]}" >&2
+  exit 1
+fi
+echo "모든 조합 통과: ${combos[*]}"

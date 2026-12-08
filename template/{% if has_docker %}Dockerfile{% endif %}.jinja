@@ -1,0 +1,103 @@
+{%- set wheels = dist_deps | map(attribute='name') | map('replace', '-', '_') | list -%}
+# {{ app_name }} 이미지: 다단계 빌드, 비 root(UID/GID 10001), 런타임에 pip·빌드 도구 없음
+# 패키지는 Cython 확장 모듈(.so, strip 적용)로만 들어감(소스 .py·.c·.pyc·.pyi 없음)
+# 단계: builder(wheel 빌드·설치) → runtime(배포 이미지) → test(컴파일 산출물 시험, --target test) → 기본 타깃 runtime
+# 확장 모듈: {{ app_name }} 는 scripts/build_cython_wheels.py 가 만든 플랫폼 wheel(Windows·Linux 배포 wheel 과 같은 경로),
+# 의존 dist wheel({{ dist_deps | map(attribute='name') | join('·') }})은 공개 배포 저장소(<소스 저장소>-dist) Release 의 manylinux wheel
+# (목록·태그는 pyproject.toml [tool.uv.sources] 한 곳, scripts/fetch_dist_wheels.py 가 SHA256SUMS 대조 뒤 받음)
+FROM python:3.15-slim AS builder
+ENV UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/local/bin/python3.15 \
+    UV_COMPILE_BYTECODE=0 \
+    UV_CACHE_DIR=/tmp/uv-cache \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+# Cython·setuptools·wheel 고정 버전은 빌드 스크립트 PEP 723 헤더 한 곳에만 둠(여기는 uv 만)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install uv==0.13.13
+WORKDIR /src
+# 제3자 의존성 계층(pyproject.toml·uv.lock 만 필요, 소스가 바뀌어도 재사용): uv.lock 의 해시 고정 목록 설치.
+# 의존 dist wheel(비공개 git 의존)은 목록에서 빼고 아래에서 확장 모듈 wheel 로 설치
+COPY pyproject.toml uv.lock ./
+RUN uv export --frozen --no-dev --no-emit-project{% for d in dist_deps %} --no-emit-package {{ d.name }}{% endfor %} \
+      -q -o /tmp/requirements.txt \
+ && uv venv /opt/venv \
+ && uv pip install --python /opt/venv/bin/python --require-hashes -r /tmp/requirements.txt \
+ && uv export --frozen --only-dev --no-emit-project --no-hashes -q -o /src/dev-requirements.txt \
+ && rm -rf /tmp/requirements.txt "$UV_CACHE_DIR"
+COPY README.md ./
+COPY scripts ./scripts
+COPY src ./src
+# 판은 git 태그에서 계산하는데 .dockerignore 가 .git 을 빼므로 계산한 판(PEP 440)을 build-arg 로 받아 강제(hatch-vcs).
+# 로컬 `docker build` 는 기본값. 이 두 줄은 wheel 빌드 직전에 둬서 판이 바뀌어도 앞 계층 캐시를 재사용
+ARG VERSION=0.0.0.dev0
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
+# 의존 dist wheel 은 공개 배포 저장소에서 받으므로 토큰(BuildKit secret)이 필요 없음.
+# 앱 wheel 빌드(CFLAGS -g0: 디버그 정보 없음, 스크립트 기본 병렬 최대 4) → 모든 wheel 을 의존성 없이(--no-deps) 설치
+RUN python scripts/fetch_dist_wheels.py --platform linux --out /tmp/wheels \
+ && CFLAGS="-g0 -O2" uv run --script scripts/build_cython_wheels.py --out /tmp/wheels \
+ && uv pip install --python /opt/venv/bin/python --no-deps /tmp/wheels/*.whl \
+ && rm -rf /tmp/wheels "$UV_CACHE_DIR"
+# 런타임에 쓰지 않는 파일 제거: 테스트·타입 스텁·정적 라이브러리·바이트코드·설치 도구
+# (dist-info 는 제3자 LICENSE 를 담고 있어 건드리지 않음. 맞은 폴더는 prune 으로 내려가지 않음)
+RUN find /opt/venv \( -name '*.dist-info' -prune \) -o \
+      \( \( -name '__pycache__' -o -name 'tests' -o -name 'test' -o -name '*.pyi' -o -name '*.a' \) \
+         -prune -exec rm -rf {} + \) \
+ && rm -f /opt/venv/bin/uv /opt/venv/bin/pip*
+
+FROM python:3.15-slim AS runtime
+ARG UID=10001
+ARG GID=10001
+# --- 앱 고유: 런타임 환경변수·시스템 패키지(apt)·데이터 폴더 ---
+ENV PATH=/opt/venv/bin:$PATH \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONSAFEPATH=1
+RUN groupadd --gid ${GID} app \
+ && useradd --uid ${UID} --gid ${GID} --no-create-home --shell /usr/sbin/nologin app \
+ && mkdir -p /data /app \
+ && chown -R ${UID}:${GID} /data
+# --- 앱 고유 끝 ---
+COPY --from=builder /opt/venv /opt/venv
+# 베이스 이미지의 pip·setuptools·wheel(과 ensurepip)은 런타임에 필요 없어 지움(설치 도구가 없는 실행 이미지)
+RUN /usr/local/bin/python -m pip uninstall -y pip setuptools wheel \
+ && rm -f /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.* \
+ && rm -rf /usr/local/lib/python3.15/ensurepip
+USER ${UID}:${GID}
+# 쓰기 불가 작업 폴더(root 소유): 작업 폴더에 놓인 파일이 import 경로에 끼어들 여지 없음
+WORKDIR /app
+# VOLUME 은 선언하지 않음(익명 볼륨 방지). 영속 저장은 스택·`-v` 로 /data 아래에 마운트
+{%- if has_service %}
+# --- 앱 고유: 헬스체크(상태 파일 갱신 시각, 간격·유예는 앱 주기에 맞춤) ---
+HEALTHCHECK --interval=15s --timeout=10s --start-period=20s --retries=3 \
+  CMD ["{{ app_name }}", "--health-check"]
+# --- 앱 고유 끝 ---
+{%- endif %}
+ENTRYPOINT ["{{ app_name }}"]
+
+# 컴파일 산출물 시험: 런타임 이미지에 pytest 만 얹어 tests 실행(빌드 중 실행, 실패하면 빌드 실패)
+# 소스 대상 전체 시험은 저장소의 uv run pytest
+FROM runtime AS test
+ARG UID=10001
+ARG GID=10001
+USER root
+COPY --from=builder /src/dev-requirements.txt /tmp/dev-requirements.txt
+RUN --mount=from=builder,source=/usr/local/bin/uv,target=/usr/local/bin/uv \
+    uv pip install --no-cache --python /opt/venv/bin/python -r /tmp/dev-requirements.txt \
+ && mkdir -p /work && chown ${UID}:${GID} /work
+COPY --chown=${UID}:${GID} pyproject.toml /work/
+COPY --chown=${UID}:${GID} tests /work/tests
+USER ${UID}:${GID}
+WORKDIR /work
+# 소스가 아니라 .so 를 시험하는지 먼저 단언
+RUN python -c "import importlib, pkgutil, {{ ([package_name] + wheels) | join(', ') }}; \
+mods = [m for p in ({{ ([package_name] + wheels) | join(', ') }}) for m in [p] + [importlib.import_module(p.__name__ + '.' + i.name) for i in pkgutil.iter_modules(p.__path__)]]; \
+bad = [m.__name__ for m in mods if not m.__file__.endswith('.so')]; \
+assert not bad, bad; print('컴파일 모듈', len(mods))" \
+ && python -m pytest -q -p no:cacheprovider tests
+
+# 기본 타깃: 배포 이미지
+FROM runtime

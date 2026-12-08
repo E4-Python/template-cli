@@ -1,0 +1,9 @@
+"""``__version__`` 은 설치 메타데이터(git 태그에서 계산된 판)에서 읽는다."""
+
+from importlib.metadata import version
+
+import {{ package_name }}
+
+
+def test_version_matches_metadata():
+    assert {{ package_name }}.__version__ == version("{{ app_name }}")

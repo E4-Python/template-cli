@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.venv/
+# 빌드 산출물 폴더. 배포 저장소 README 원본(dist/README.md)만 추적
+/dist/*
+!/dist/README.md
+build/
+wheels/
+*.egg-info/
+.env
+.env.*
+*.log
+# init 으로 만든 로컬 설정(예시는 src/<패키지>/config.example.yaml)
+/config.yaml

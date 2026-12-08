@@ -1,0 +1,12 @@
+# {{ app_name }} 설정 예시. `{{ app_name }} init` 이 사용자 설정 폴더에 config.yaml 로 복사한다.
+# 찾는 순서: --config → 환경변수 {{ app_name | upper | replace('-', '_') }}_CONFIG·CONFIG_FILE → 사용자 설정 폴더의 config.yaml
+
+# --- 앱 고유: 설정 항목 ---
+# 이 실행의 이름(로그·dry-run 출력에 보임)
+name: default
+{%- if has_service %}
+
+# 주기 작업 간격(초)
+interval_seconds: 5
+{%- endif %}
+# --- 앱 고유 끝 ---

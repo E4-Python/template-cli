@@ -44,6 +44,8 @@ iwr {{ url }}/releases/download/<태그>/install.ps1 -OutFile $env:TEMP\{{ app_n
 
 `;` 만 쓰면 받기가 실패해도 옛 파일이 실행되므로 `if ($?)` 로 묶었습니다.
 
+Release 첨부의 무결성은 `SHA256SUMS` 로 확인합니다(`sha256sum -c SHA256SUMS --ignore-missing`).
+
 ## 설정
 {% if has_config %}
 설치 뒤 `{{ app_name }} init` 으로 사용자 설정 폴더(Linux `~/.config/{{ app_name }}/`, Windows `%APPDATA%\{{ app_name }}\`)에

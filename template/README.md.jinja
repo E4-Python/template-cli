@@ -64,10 +64,8 @@ uv sync
 uv run ruff check . && uv run ruff format --check . && uv run pytest
 ```
 
-의존 dist wheel 은 `pyproject.toml` 의 `[tool.uv.sources]` 에서 비공개 git 태그로 받는다.
-배포 wheel 빌드와 설치 스크립트는 `release.yml` 이 공개 배포 저장소(`<소스 저장소>-dist`) 의 같은 태그 wheel 을 `SHA256SUMS` 대조 뒤 쓴다.
+## 문서
 
-## 새 저장소 준비·템플릿 갱신
-
-생성 직후 할 일과 저장소 secret 목록은 [`docs/setup.md`](docs/setup.md) 에 있다(template-cli 가 관리하는 문서라 의존 dist wheel 이나
-답을 바꿔 `copier update` 하면 함께 갱신된다).
+| 구분 | 문서 | 내용 |
+| :--- | :--- | :--- |
+| 개발·릴리스 | [`docs/setup.md`](docs/setup.md) | 새 저장소 준비, `_wiring` 약속, 릴리스·CI 공통 운영, 템플릿 갱신 |

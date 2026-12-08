@@ -97,8 +97,11 @@ check_update() {
       grep -qE '^\s+service\s' <<<"$("$exe" --help)"
       grep -q -- '--health-check' <<<"$help"
       # 앱 소유 cli.py 는 아직 한 번 돌고 끝나는 본 동작: 서비스 반복 시험이 그걸 잡아야 함
-      if (cd "$dest" && .venv/bin/python -m pytest -q -k test_service_run_repeats >/dev/null); then
-        echo "[$name] cli.py 가 run_periodic 을 안 부르는데 서비스 반복 시험이 통과함" >&2
+      # 종료 코드 1(시험 실패)만 인정: 5(선택된 시험 없음) 등은 잡은 게 아님
+      local rc=0
+      (cd "$dest" && .venv/bin/python -m pytest -q -k test_service_run_repeats >/dev/null) || rc=$?
+      if [ "$rc" -ne 1 ]; then
+        echo "[$name] cli.py 가 run_periodic 을 안 부르는데 서비스 반복 시험 종료 코드 $rc(1 이어야 함)" >&2
         exit 1
       fi
       # docs/setup.md 의 안내대로 앱 소유 파일을 고친 셈: 같은 답으로 새로 만든 앱 소유 파일로 바꿈

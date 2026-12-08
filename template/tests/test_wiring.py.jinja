@@ -404,8 +404,9 @@ def test_app_health_status_hook_receives_args(tmp_path: Path, monkeypatch, capsy
 {%- endif %}
 
 
-@pytest.mark.usefixtures("wiring_service_setup")
-def test_service_run_repeats_and_writes_health_file(tmp_path: Path, capsys) -> None:
+def test_service_run_repeats_and_writes_health_file(
+    tmp_path: Path, capsys, wiring_service_setup: bool
+) -> None:
     """서비스 본 동작이 상태 파일을 쓰고 --duration 에 끝남, 그 파일로 --health-check 정상.
 
     has_service 를 켰는데 실패하면 cli.py 가 run_periodic 을 부르는지, config.py·예시 설정에
@@ -419,6 +420,9 @@ def test_service_run_repeats_and_writes_health_file(tmp_path: Path, capsys) -> N
     assert time.monotonic() - started < 10
     assert health.is_file()
     capsys.readouterr()
-    assert main([*RUN, "--health-check", "--health-file", str(health)]) == 0
-    assert json.loads(capsys.readouterr().out)["ok"] is True
+    rc = main([*RUN, "--health-check", "--health-file", str(health)])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["health_file"] == str(health)
+    if wiring_service_setup:  # 앱이 시험에서 정상 상태를 만들 수 있으면(기본)
+        assert (rc, payload["ok"]) == (0, True)
 {%- endif %}

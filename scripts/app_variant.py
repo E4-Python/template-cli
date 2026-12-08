@@ -91,13 +91,13 @@ def apply_conftest(root: Path) -> None:
     _replace(conftest, '    return ""\n', '    return "name: svc\\n"\n')
     _replace(
         conftest,
-        "def wiring_service_setup() -> None:\n",
-        "def wiring_service_setup(monkeypatch: pytest.MonkeyPatch) -> None:\n",
+        "def wiring_service_setup() -> bool:\n",
+        "def wiring_service_setup(monkeypatch: pytest.MonkeyPatch) -> bool:\n",
     )
     _replace(
         conftest,
-        '상태 파일을 쓰게 한다.\n    """\n',
-        '상태 파일을 쓰게 한다.\n    """\n'
+        '(그 파일을 판정에 썼는지만 봄).\n    """\n',
+        '(그 파일을 판정에 썼는지만 봄).\n    """\n'
         '    monkeypatch.setenv("VARIANT_SOURCE", "mock")\n',
     )
 

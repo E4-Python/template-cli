@@ -1,0 +1,70 @@
+{%- set url = 'https://github.com/' ~ dist_repo -%}
+# {{ app_name }}
+
+{{ app_name }} 의 공개 배포 저장소입니다. 소스는 비공개이고, 이 저장소에는 배포 파일(Release 첨부)과
+최신 정식판의 설치 스크립트{% if has_config %}·예시 설정{% endif %}(main 브랜치)만 있습니다.
+
+## 설치
+
+최신 정식판을 설치합니다. 다시 실행하면 최신판으로 갱신합니다.
+
+### Linux
+
+```bash
+curl -fsSL {{ url }}/raw/main/install.sh | bash
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm {{ url }}/raw/main/install.ps1 | iex
+```
+
+옛 Windows(PowerShell 5.1 이하)에서 받기가 TLS 오류로 실패하면 명령 앞에 아래 한 줄을 붙입니다.
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12';
+```
+
+### 판 고정 설치
+
+특정 판을 설치하려면 [Release]({{ url }}/releases) 의 설치 스크립트를 씁니다.
+`<태그>` 자리에 `v1.0.0` 처럼 Release 태그를 넣습니다.
+
+```bash
+curl -fsSL {{ url }}/releases/download/<태그>/install.sh | bash
+```
+
+파일로 실행할 때는 Release 첨부 `install.ps1`(BOM 있음)을 씁니다. 이 저장소 main 의 `install.ps1` 은 `irm | iex` 전용입니다
+(BOM 없음, 한글 Windows PowerShell 5.1 에서 파일로 실행하면 파싱 오류).
+
+```powershell
+iwr {{ url }}/releases/download/<태그>/install.ps1 -OutFile $env:TEMP\{{ app_name }}-install.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-install.ps1 }
+```
+
+`;` 만 쓰면 받기가 실패해도 옛 파일이 실행되므로 `if ($?)` 로 묶었습니다.
+
+## 설정
+{% if has_config %}
+설치 뒤 `{{ app_name }} init` 으로 사용자 설정 폴더(Linux `~/.config/{{ app_name }}/`, Windows `%APPDATA%\{{ app_name }}\`)에
+`config.yaml` 을 만들어 고치고, `{{ app_name }} --dry-run` 으로 확인한 뒤{% if has_service %} `{{ app_name }} service install` 로 상시 실행합니다{% else %} 실행합니다{% endif %}.
+`{{ app_name }} -v` 는 설치된 판을 출력합니다(상세 로그는 `--verbose`).
+
+예시 설정: [config.example.yaml]({{ url }}/raw/main/config.example.yaml)
+{% else %}
+`{{ app_name }} --help` 로 사용법을, `{{ app_name }} -v` 로 설치된 판을 봅니다(상세 로그는 `--verbose`).
+{% endif %}
+오프라인 설치는 설치 스크립트와 현재 OS 용 wheel {{ dist_deps | length + 1 }}개(`{{ package_name }}`, 공통 라이브러리
+{%- for d in dist_deps %} [`{{ d.name | replace('-', '_') }}`](https://github.com/{{ d.repo }}-dist/releases){{ '·' if not loop.last }}{% endfor %})를
+한 폴더에 두고 스크립트를 파일로 실행합니다.
+
+## 지원 플랫폼
+
+Linux(x86_64)·Windows(x86_64). 정확한 요구 조건은 Release 의 wheel 파일 이름 태그를 따릅니다.
+
+## 안내
+
+- 소스는 비공개입니다. 이 저장소는 배포 파일만 올리며 이슈·위키는 쓰지 않습니다.
+- 이 저장소의 파일(Release 와 main 브랜치)은 소스 저장소의 정식판 릴리스에서 자동으로 반영되므로 직접 커밋하지 마세요.
+  main 은 새 판의 설치 시험을 통과한 뒤에만 바뀝니다.
+- MIT 라이선스(배포된 wheel·설치 스크립트 대상, [LICENSE](LICENSE)). 소스 저장소는 비공개입니다.

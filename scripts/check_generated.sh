@@ -42,6 +42,8 @@ check_one() {
   else
     test ! -e "$dest/Dockerfile" && test ! -e "$dest/scripts/ci_verify_image.sh"
   fi
+  # 배포 저장소 README 원본(생성물 .gitignore 의 /dist/* 예외. 템플릿 쪽에서도 ignore 에 걸려 빠지기 쉬움)
+  test -f "$dest/dist/README.md"
   if [ "$combo" = minimal ]; then
     test ! -e "$dest/src/demo_minimal/config.py" && test ! -e "$dest/src/demo_minimal/config.example.yaml"
   fi

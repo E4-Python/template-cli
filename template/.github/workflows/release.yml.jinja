@@ -21,7 +21,7 @@
         if [ "$RUNNER_OS" = Windows ]; then exe="$VENV_BIN/{{ app_name }}.exe"; else exe="$VENV_BIN/{{ app_name }}"; fi
         "$exe" --help > /dev/null
         # --- 앱 고유: 설치본 스모크(설정 없이 도는 dry-run) ---
-        "$exe" --dry-run > /dev/null
+        "$exe" {% if run_command %}{{ run_command }} {% endif %}--dry-run > /dev/null
         # --- 앱 고유 끝 ---
       # 설치 스크립트 2회(설치·갱신) + 설치된 판 확인
       post_install: bash scripts/ci_post_install.sh

@@ -58,6 +58,54 @@ has_service:
     has_service 는 has_config 가 필요함(service install 이 설정 파일을 등록함)
     {% endif %}
 
+subcommands:
+  type: str
+  help: >-
+    앱 하위 명령(쉼표로 구분, 예 "live, batch"). 비우면 하위 명령 없는 단일 명령.
+    하위 명령마다 공통 옵션(설정·로그·dry-run)이 붙고 cli.py 에 명령별 동작 함수가 생긴다
+  default: ""
+  validator: >-
+    {% set ns = namespace(err='', seen=[]) %}
+    {% for c in subcommands.split(',') | map('trim') | reject('equalto', '') %}
+    {% if not (c | regex_search('^[a-z][a-z0-9]*(-[a-z0-9]+)*$')) %}
+    {% set ns.err = '하위 명령은 소문자·숫자·하이픈: ' ~ c %}
+    {% elif c in ['init', 'service', 'background'] %}
+    {% set ns.err = c ~ ' 는 e4cli 공통 명령 이름이라 쓸 수 없음' %}
+    {% elif c in ns.seen %}
+    {% set ns.err = '하위 명령 중복: ' ~ c %}
+    {% endif %}
+    {% set ns.seen = ns.seen + [c] %}
+    {% endfor %}
+    {{ ns.err }}
+
+service_command:
+  type: str
+  help: service·background 가 돌릴 하위 명령(헬스·--duration 도 이 명령에 붙음)
+  when: "{{ has_service and (subcommands | trim) != '' }}"
+  default: "{{ (subcommands.split(',') | map('trim') | reject('equalto', '') | list | first) or '' }}"
+  validator: >-
+    {% if has_service and (subcommands | trim) and service_command not in (subcommands.split(',') | map('trim') | list) %}
+    하위 명령 목록({{ subcommands }}) 중 하나여야 함
+    {% endif %}
+
+# 계산값(묻지 않고 답 파일에도 남기지 않음): 하위 명령 목록과 본 동작을 띄우는 명령
+app_commands:
+  type: yaml
+  when: false
+  default: "{{ subcommands.split(',') | map('trim') | reject('equalto', '') | list | tojson }}"
+
+run_command:
+  type: str
+  when: false
+  default: >-
+    {%- set cmds = subcommands.split(',') | map('trim') | reject('equalto', '') | list -%}
+    {%- if cmds and has_service %}{{ service_command }}{% elif cmds %}{{ cmds[0] }}{% endif -%}
+
+run_line:
+  type: str
+  when: false
+  default: "{{ app_name }}{% if run_command %} {{ run_command }}{% endif %}"
+
 has_docker:
   type: bool
   help: 컨테이너 이미지를 내는가(Dockerfile·이미지 검증·GHCR 워크플로)
@@ -95,4 +143,4 @@ dist_deps:
 
 _message_after_copy: |
   생성 완료: {{ _copier_conf.dst_path }}
-  처음 할 일은 생성된 README.md 의 "새 저장소 체크리스트" 를 따른다(git init·uv lock·secret·배포 저장소).
+  처음 할 일은 생성된 docs/setup.md 를 따른다(git init·uv lock·secret·배포 저장소).

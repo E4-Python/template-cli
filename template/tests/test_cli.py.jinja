@@ -17,9 +17,12 @@ import pytest
 
 from {{ package_name }}.cli import main
 
+# 본 동작을 띄우는 하위 명령(하위 명령이 없으면 빈 목록)
+RUN = [{% if run_command %}"{{ run_command }}"{% endif %}]
+
 
 def test_dry_run_prints_plan_json(capsys) -> None:
-    assert main(["--dry-run"]) == 0
+    assert main([*RUN, "--dry-run"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
 {%- if has_config %}
@@ -29,7 +32,7 @@ def test_dry_run_prints_plan_json(capsys) -> None:
 def test_config_values_are_read(tmp_path: Path, capsys) -> None:
     cfg = tmp_path / "c.yaml"
     cfg.write_text("name: mine\n", encoding="utf-8")
-    assert main(["--config", str(cfg), "--dry-run"]) == 0
+    assert main([*RUN, "--config", str(cfg), "--dry-run"]) == 0
     assert json.loads(capsys.readouterr().out)["config"]["name"] == "mine"
 
 
@@ -49,7 +52,7 @@ def test_config_error_exits_2_with_path_and_source(
 ) -> None:
     cfg = tmp_path / "bad.yaml"
     cfg.write_text(text, encoding="utf-8")
-    assert main(["--config", str(cfg), "--dry-run"]) == 2
+    assert main([*RUN, "--config", str(cfg), "--dry-run"]) == 2
     err = capsys.readouterr().err
     assert f"{cfg} (출처 --config)" in err
     assert hint in err
@@ -62,11 +65,11 @@ def test_run_with_duration_writes_health_then_health_check_passes(tmp_path: Path
     cfg.write_text("interval_seconds: 0.1\n", encoding="utf-8")
     health = tmp_path / "health.json"
     started = time.monotonic()
-    rc = main(["--config", str(cfg), "--duration", "0.5", "--health-file", str(health)])
+    rc = main([*RUN, "--config", str(cfg), "--duration", "0.5", "--health-file", str(health)])
     assert rc == 0
     assert time.monotonic() - started < 5
     assert json.loads(health.read_text(encoding="utf-8"))["status"] == "running"
 
-    assert main(["--health-check", "--health-file", str(health)]) == 0
+    assert main([*RUN, "--health-check", "--health-file", str(health)]) == 0
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["ok"] is True
 {%- endif %}

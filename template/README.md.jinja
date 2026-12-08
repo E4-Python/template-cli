@@ -24,16 +24,16 @@ irm https://github.com/{{ dist_repo }}/raw/main/install.ps1 | iex
 {{ app_name }} --help
 {%- if has_config %}
 {{ app_name }} init               # 사용자 설정 폴더에 config.yaml 생성
-{{ app_name }} --dry-run          # 읽은 설정·출처 확인
+{{ run_line }} --dry-run          # 읽은 설정·출처 확인
 {{ app_name }} --config config.yaml
 {%- else %}
-{{ app_name }} --dry-run
+{{ run_line }} --dry-run
 {{ app_name }}
 {%- endif %}
 {%- if has_service %}
 {{ app_name }} service install    # 상시 실행 등록(Linux systemd 사용자 유닛, Windows 작업 스케줄러)
 {{ app_name }} background start   # 임시 백그라운드 실행
-{{ app_name }} --health-check     # 상태 파일 갱신 시각 확인
+{{ run_line }} --health-check     # 상태 파일 갱신 시각 확인
 {%- endif %}
 ```
 {%- if has_config %}
@@ -50,7 +50,7 @@ Windows `%APPDATA%\{{ app_name }}\config.yaml`) 순서로 찾는다. 예시는 `
 ```bash
 docker build --build-arg VERSION=0.0.0.dev0 -t {{ app_name }}:dev .
 docker build --target test -t {{ app_name }}:test .   # 컴파일 산출물(.so) 시험
-docker run --rm {{ app_name }}:dev --dry-run
+docker run --rm {{ app_name }}:dev {% if run_command %}{{ run_command }} {% endif %}--dry-run
 ```
 
 개발판·정식판 이미지는 `release.yml` 이 GHCR(`ghcr.io/{{ dist_repo.split('/')[0] | lower }}/{{ app_name }}`)에 올린다.

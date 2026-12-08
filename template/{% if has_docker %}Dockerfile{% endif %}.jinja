@@ -77,10 +77,14 @@ WORKDIR /app
 {%- if has_service %}
 # --- 앱 고유: 헬스체크(상태 파일 갱신 시각, 간격·유예는 앱 주기에 맞춤) ---
 HEALTHCHECK --interval=15s --timeout=10s --start-period=20s --retries=3 \
-  CMD ["{{ app_name }}", "--health-check"]
+  CMD ["{{ app_name }}", {% if run_command %}"{{ run_command }}", {% endif %}"--health-check"]
 # --- 앱 고유 끝 ---
 {%- endif %}
 ENTRYPOINT ["{{ app_name }}"]
+{%- if has_service and run_command %}
+# 인자 없이 띄우면 상시 실행 하위 명령
+CMD ["{{ run_command }}"]
+{%- endif %}
 # --- 앱 고유: 기본 인자(CMD)·볼륨 ---
 # --- 앱 고유 끝 ---
 

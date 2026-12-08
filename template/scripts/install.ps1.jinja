@@ -398,12 +398,12 @@
             Fail "설치 확인 실패: 도구 Python 이 정식판 아님 또는 실행 실패(출력 '$levelText', 종료 코드 $($level.Code)). install.ps1 다시 실행"
         }
         # --- 앱 고유: 설치 확인(컴파일 모듈을 실제로 타는 설정 없는 dry-run) ---
-        $dry = Invoke-Clean $exe @('--dry-run')
+        $dry = Invoke-Clean $exe @({% if run_command %}'{{ run_command }}', {% endif %}'--dry-run')
         if ($dry.Code -ne 0) {
             [Console]::Error.WriteLine($dry.Err)
-            Fail "설치 확인 실패: {{ app_name }} --dry-run 종료 코드 $($dry.Code)(Python $levelText). -1073741819 면 Python 판 불일치"
+            Fail "설치 확인 실패: {{ run_line }} --dry-run 종료 코드 $($dry.Code)(Python $levelText). -1073741819 면 Python 판 불일치"
         }
-        Note "설치 확인: Python $levelText, {{ app_name }} --dry-run 성공"
+        Note "설치 확인: Python $levelText, {{ run_line }} --dry-run 성공"
         # --- 앱 고유 끝 ---
         Restart-StoppedTasks
 
@@ -415,7 +415,7 @@
         }
         # --- 앱 고유: 설치 뒤 안내 ---
 {%- if has_config %}
-        Note "다음: {{ app_name }} init 으로 설정 파일($(Join-Path $env:APPDATA '{{ app_name }}\config.yaml'))을 만들고 고친 뒤 {{ app_name }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}"
+        Note "다음: {{ app_name }} init 으로 설정 파일($(Join-Path $env:APPDATA '{{ app_name }}\config.yaml'))을 만들고 고친 뒤 {{ run_line }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}"
 {%- endif %}
         # --- 앱 고유 끝 ---
         while ($Error.Count -gt $errorBase) { $Error.RemoveAt(0) }

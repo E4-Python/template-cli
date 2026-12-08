@@ -309,9 +309,9 @@ EOF
   esac
   rc=0
   # --- 앱 고유: 설치 확인(컴파일 모듈을 실제로 타는 설정 없는 dry-run) ---
-  clean_run "$bin_dir/{{ app_name }}" --dry-run >/dev/null || rc=$?
-  [ "$rc" -eq 0 ] || fail "설치 확인 실패: {{ app_name }} --dry-run 종료 코드 $rc(Python $level)"
-  note "설치 확인: Python $level, {{ app_name }} --dry-run 성공"
+  clean_run "$bin_dir/{{ app_name }}" {% if run_command %}{{ run_command }} {% endif %}--dry-run >/dev/null || rc=$?
+  [ "$rc" -eq 0 ] || fail "설치 확인 실패: {{ run_line }} --dry-run 종료 코드 $rc(Python $level)"
+  note "설치 확인: Python $level, {{ run_line }} --dry-run 성공"
   # --- 앱 고유 끝 ---
   restart_units
 
@@ -322,7 +322,7 @@ EOF
   # --- 앱 고유: 설치 뒤 안내 ---
 {%- if has_config %}
   # shellcheck disable=SC2031  # clean_run 하위 셸의 XDG_CONFIG_HOME 변경은 의도(여기는 사용자 값)
-  note "다음: {{ app_name }} init 으로 설정 파일(${XDG_CONFIG_HOME:-$HOME/.config}/{{ app_name }}/config.yaml)을 만들고 고친 뒤 {{ app_name }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}"
+  note "다음: {{ app_name }} init 으로 설정 파일(${XDG_CONFIG_HOME:-$HOME/.config}/{{ app_name }}/config.yaml)을 만들고 고친 뒤 {{ run_line }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}"
 {%- endif %}
   # --- 앱 고유 끝 ---
 }

@@ -175,7 +175,7 @@ unset CI_INSTALL_URL CI_IEX_URL
 "$exe" --help >/dev/null
 
 # --- 앱 고유: 설치본 스모크(설정 없이 도는 dry-run, 짧은 실제 실행 등) ---
-"$exe" --dry-run > /dev/null
+"$exe" {% if run_command %}{{ run_command }} {% endif %}--dry-run > /dev/null
 # --- 앱 고유 끝 ---
 
 # 설치된 판 = 태그의 판(정식 vX.Y.Z → X.Y.Z, 개발판 X.Y.Z.devN-g<sha> → X.Y.Z.devN)

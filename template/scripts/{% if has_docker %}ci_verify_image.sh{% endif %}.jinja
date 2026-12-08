@@ -52,7 +52,7 @@ rm -rf "$work"
 # 기동 시험
 docker run --rm "$image" --help >/dev/null
 # --- 앱 고유: 이미지 기동 스모크 ---
-docker run --rm "$image" --dry-run >/dev/null
+docker run --rm "$image" {% if run_command %}{{ run_command }} {% endif %}--dry-run >/dev/null
 # --- 앱 고유 끝 ---
 
 # 이미지 안 패키지 판이 계산한 판과 같아야 함(.git 없이 빌드하므로 build-arg 가 반영됐는지 확인)

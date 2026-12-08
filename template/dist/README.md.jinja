@@ -47,7 +47,7 @@ iwr {{ url }}/releases/download/<태그>/install.ps1 -OutFile $env:TEMP\{{ app_n
 ## 설정
 {% if has_config %}
 설치 뒤 `{{ app_name }} init` 으로 사용자 설정 폴더(Linux `~/.config/{{ app_name }}/`, Windows `%APPDATA%\{{ app_name }}\`)에
-`config.yaml` 을 만들어 고치고, `{{ app_name }} --dry-run` 으로 확인한 뒤{% if has_service %} `{{ app_name }} service install` 로 상시 실행합니다{% else %} 실행합니다{% endif %}.
+`config.yaml` 을 만들어 고치고, `{{ run_line }} --dry-run` 으로 확인한 뒤{% if has_service %} `{{ app_name }} service install` 로 상시 실행합니다{% else %} 실행합니다{% endif %}.
 `{{ app_name }} -v` 는 설치된 판을 출력합니다(상세 로그는 `--verbose`).
 
 예시 설정: [config.example.yaml]({{ url }}/raw/main/config.example.yaml)

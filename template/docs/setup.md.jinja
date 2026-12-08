@@ -25,4 +25,14 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
 
 `uvx copier update`(template-cli 태그 기준)로 받는다. 기능을 켜거나 끄려면 `uvx copier update -d has_config=true` 처럼 답을 바꾼다.
 `_wiring.py` 가 다시 만들어져 `--config`·`init`·service 같은 공통 부분이 붙고, 앱 소유 파일은 그대로라 새 기능을 쓰는 앱 코드
-(예: 서비스 반복은 `_wiring.run_periodic`)는 직접 더한다. 충돌은 `# --- 앱 고유` 구간 밖에서 생기지 않게 유지한다.
+는 직접 더한다. 충돌은 `# --- 앱 고유` 구간 밖에서 생기지 않게 유지한다.
+
+답을 바꿨을 때 앱 소유 파일에서 직접 할 일:
+
+- `has_config` 를 켜면: `config.py`·`config.example.yaml` 이 새로 생긴다(없던 파일이라). 설정 항목을 채운다.
+- `has_service` 를 켜면: `cli.py` 의 본 동작에서 `_wiring.run_periodic(args, tick, config.interval_seconds)` 를 부르고,
+  `config.py`·`config.example.yaml` 에 반복 주기 항목(`interval_seconds`)을 더한다. 안 하면 본 동작이 한 번 돌고 끝나
+  `tests/test_wiring.py` 의 서비스 반복 시험이 실패한다. 상태 판정을 바꾸려면 `cli.py` 나 `config.py` 에
+  `health_status(상태 파일, 허용 초) -> (정상 여부, 출력 dict)` 를 두고, `tick` 이 dict 를 돌려주면 상태 파일에 함께 쓰인다.
+- `subcommands` 를 바꾸면: `cli.py` 의 `HANDLERS` 에 명령별 함수를 더하거나 뺀다(`args.command` 가 고른 명령).
+

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # 템플릿을 조합별로 생성해 생성물 검사(ruff check·ruff format --check·pytest·셸 문법·워크플로 YAML)를 돌린다.
-# 사용: scripts/check_generated.sh [조합...]   조합: minimal config service docker update(기본 전부)
-#   update: minimal 로 생성·커밋 → copier update -d has_config=true → -d has_service=true, 단계마다 배선·검사 확인
+# 사용: scripts/check_generated.sh [조합...]   조합: minimal config service docker sub update update-sub(기본 전부)
+#   sub: 설정+서비스+도커+앱 하위 명령(live,batch)
+#   update(-sub): minimal(하위 명령 live,batch) 생성·커밋 → copier update -d has_config=true → -d has_service=true,
+#   단계마다 배선·검사 확인(서비스를 켠 뒤 앱 소유 cli.py 를 안 고치면 서비스 반복 시험이 실패하는지도 확인)
 # 환경 변수: CHECK_OUT(생성 폴더 루트, 기본 임시 폴더), PYTHON(기본 3.15), COPIER(기본 copier==9.19.1)
 # 토큰을 쓰지 않는다: e4cli 는 공개 배포 저장소(E4-Python/cli-base-dist) Release wheel 을
 # 생성물의 scripts/fetch_dist_wheels.py 가 SHA256SUMS 대조 뒤 받는다(비공개 git 의존을 받지 않음).
@@ -13,7 +15,7 @@ copier=${COPIER:-copier==9.19.1}
 out=${CHECK_OUT:-$(mktemp -d)}
 combos=("$@")
 [ "${1:-}" != --one ] || combos=()
-[ ${#combos[@]} -gt 0 ] || combos=(minimal config service docker update)
+[ ${#combos[@]} -gt 0 ] || combos=(minimal config service docker sub update update-sub)
 
 answers() {
   case "$1" in
@@ -22,8 +24,9 @@ answers() {
     config) echo "has_config=true has_service=false has_docker=false package_name=democfg" ;;
     service) echo "has_config=true has_service=true has_docker=false" ;;
     docker) echo "has_config=true has_service=true has_docker=true" ;;
-    update) echo "has_config=false has_service=false has_docker=false" ;;
-    *) echo "알 수 없는 조합: $1 (minimal·config·service·docker·update)" >&2; return 2 ;;
+    sub) echo "has_config=true has_service=true has_docker=true subcommands=live,batch" ;;
+    update | update-sub) echo "" ;;
+    *) echo "알 수 없는 조합: $1 (minimal·config·service·docker·sub·update·update-sub)" >&2; return 2 ;;
   esac
 }
 
@@ -53,47 +56,66 @@ run_checks() {
 }
 
 # 답을 바꿔 update: 앱 소유 파일(cli.py 등)을 그대로 둬도 _wiring.py·test_wiring.py 가 다시 만들어져 배선이 바뀌는지
+# 사용: check_update <이름> <하위 명령(쉼표, 빈 값이면 단일 명령)>
 check_update() {
-  local dest="$out/update" exe help
+  local name=$1 subs=$2 dest="$out/$1" exe help run=()
+  local app="demo-$name"
+  [ -z "$subs" ] || run=("${subs%%,*}")  # 본 동작·서비스 명령 = 첫 하위 명령
   # update 는 생성 때의 _commit 을 다시 받아 비교하므로 커밋 안 한 변경(임시 커밋)으로는 못 돎
   if [ -n "$(git -C "$root" status --porcelain)" ]; then
-    echo "[update] 템플릿에 커밋 안 한 변경이 있음: 커밋한 뒤 다시 실행" >&2
+    echo "[$name] 템플릿에 커밋 안 한 변경이 있음: 커밋한 뒤 다시 실행" >&2
     exit 1
   fi
-  echo "::group::[update] minimal 생성·설치"
+  echo "::group::[$name] minimal(하위 명령: ${subs:-없음}) 생성·설치"
   rm -rf "$dest"
-  uvx "$copier" copy --quiet --defaults --vcs-ref HEAD -d app_name=demo-update \
+  uvx "$copier" copy --quiet --defaults --vcs-ref HEAD -d app_name="$app" -d subcommands="$subs" \
     -d has_config=false -d has_service=false -d has_docker=false "$root" "$dest"
   install_env "$dest"
-  exe="$dest/.venv/bin/demo-update"
-  help=$("$exe" --help)
-  if grep -q -- '--config' <<<"$help"; then echo "[update] minimal 인데 --config 가 있음" >&2; exit 1; fi
+  exe="$dest/.venv/bin/$app"
+  help=$("$exe" "${run[@]}" --help)
+  if grep -q -- '--config' <<<"$help"; then echo "[$name] minimal 인데 --config 가 있음" >&2; exit 1; fi
   echo "::endgroup::"
 
   local step
   for step in has_config has_service; do
-    echo "::group::[update] copier update -d $step=true"
+    echo "::group::[$name] copier update -d $step=true"
     (cd "$dest" && uvx "$copier" update --quiet --defaults --vcs-ref HEAD -d "$step=true")
     if (cd "$dest" && git status --porcelain | grep -E '\.rej$') ||
       grep -rln '^<<<<<<< ' "$dest" --exclude-dir=.git --exclude-dir=.venv; then
-      echo "[update] $step: update 충돌" >&2
+      echo "[$name] $step: update 충돌" >&2
       exit 1
     fi
     (cd "$dest" && git_ci add -A && git_ci commit -q -m "chore: $step 켬")
     help=$("$exe" --help)
-    grep -q -- '--config' <<<"$help"
     grep -qE '^\s+init\s' <<<"$help"
     "$exe" init "$dest/init-check" >/dev/null
     test -s "$dest/init-check/config.yaml"
     rm -rf "$dest/init-check"
+    help=$("$exe" "${run[@]}" --help)
+    grep -q -- '--config' <<<"$help"
     if [ "$step" = has_service ]; then
-      grep -qE '^\s+service\s' <<<"$help"
+      grep -qE '^\s+service\s' <<<"$("$exe" --help)"
       grep -q -- '--health-check' <<<"$help"
+      # 앱 소유 cli.py 는 아직 한 번 돌고 끝나는 본 동작: 서비스 반복 시험이 그걸 잡아야 함
+      if (cd "$dest" && .venv/bin/python -m pytest -q -k test_service_run_repeats >/dev/null); then
+        echo "[$name] cli.py 가 run_periodic 을 안 부르는데 서비스 반복 시험이 통과함" >&2
+        exit 1
+      fi
+      # docs/setup.md 의 안내대로 앱 소유 파일을 고친 셈: 같은 답으로 새로 만든 앱 소유 파일로 바꿈
+      local fresh="$out/$name-fresh" f
+      rm -rf "$fresh"
+      uvx "$copier" copy --quiet --defaults --vcs-ref HEAD -d app_name="$app" -d subcommands="$subs" \
+        -d has_config=true -d has_service=true -d has_docker=false "$root" "$fresh"
+      for f in src/demo_${name//-/_}/cli.py src/demo_${name//-/_}/config.py \
+        src/demo_${name//-/_}/config.example.yaml tests/test_cli.py; do
+        cp "$fresh/$f" "$dest/$f"
+      done
+      rm -rf "$fresh"
     fi
     run_checks "$dest"
     echo "::endgroup::"
   done
-  echo "[update] 통과"
+  echo "[$name] 통과"
 }
 
 check_one() {
@@ -171,7 +193,10 @@ check_one() {
 }
 
 if [ "${1:-}" = --one ]; then
-  if [ "$2" = update ]; then check_update; exit 0; fi
+  case "$2" in
+    update) check_update update ""; exit 0 ;;
+    update-sub) check_update update-sub "live,batch"; exit 0 ;;
+  esac
   check_one "$2"  # 하위 프로세스: set -e 가 그대로 적용됨(if 조건 안의 함수 호출은 set -e 가 꺼짐)
   exit 0
 fi

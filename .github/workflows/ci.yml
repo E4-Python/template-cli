@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        combo: [minimal, config, service, docker, update]
+        combo: [minimal, config, service, docker, sub, update, update-sub]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3

@@ -80,7 +80,7 @@ my-app live --health-check                   # 헬스는 서비스가 돌리는 
 
 `_wiring` 이 앱에서 찾는 이름(`HANDLERS`, `load_config(path, source=None, *, for_service=False)` 와 `e4cli.ConfigError`,
 `launch_warnings`, 헬스 기본값·훅)과 test_wiring 이 앱에 맞추는 conftest fixture(`wiring_subcommand_args`·`wiring_config_text`·
-`wiring_service_setup`, 앱 fixture 구간·`pytest_plugins`)는 생성물의 `docs/setup.md` "`_wiring` 과 앱의 약속"·"시험 fixture" 에 적는다.
+`wiring_service_setup`·`wiring_test_env`, 앱 fixture 구간·`pytest_plugins`)는 생성물의 `docs/setup.md` "`_wiring` 과 앱의 약속"·"시험 fixture" 에 적는다.
 
 저장소 secret 목록처럼 답(`dist_deps`)에 따라 바뀌는 안내는 앱 소유 README 가 아니라 배선 쪽 문서 `docs/setup.md` 에 둔다.
 
@@ -103,7 +103,7 @@ wheel(SHA256SUMS 대조, Python 3.15) 설치 → `ruff check`·`ruff format --ch
 서비스 조합은 앱 소유 `cli.py` 에 늘 비정상이라 답하는 `health_status` 훅을 더한 상태로도 `tests/test_wiring.py` 가 통과하는지 본다
 (서비스 반복 시험은 앱 훅으로 판정하는 게 맞아 뺀다).
 `sub` 조합은 `scripts/app_variant.py` 로 앱을 다른 모양(batch 필수 위치 인자, live 가 자체 루프·자체 상태 형식·세 인자 훅,
-서비스용 엄격 검사)으로 바꿔 conftest 를 안 고치면 해당 시험 세 개가 실패하고, `wiring_*` fixture 만 고치면 test_wiring 이 통과하는지 본다.
+서비스용 엄격 검사, 설정 파일 없을 때 환경변수 필요)으로 바꿔 conftest 를 안 고치면 해당 시험 네 개가 실패하고, `wiring_*` fixture 만 고치면 test_wiring 이 통과하는지 본다.
 CI(`.github/workflows/ci.yml`)도 같은 스크립트를 조합별 job 으로 돌린다.
 
 ## 판

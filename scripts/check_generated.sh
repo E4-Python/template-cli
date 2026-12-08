@@ -194,13 +194,14 @@ check_one() {
   fi
 
   if [ "$combo" = sub ]; then
-    echo "::group::[$combo] 다른 앱 모양(필수 위치 인자·자체 루프·서비스용 엄격 검사)을 conftest fixture 로 맞춤"
+    echo "::group::[$combo] 다른 앱 모양(필수 위치 인자·자체 루프·서비스용 엄격 검사·시험용 환경변수)을 conftest fixture 로 맞춤"
     (
       cd "$dest"
       local variant="$root/scripts/app_variant.py" expected
       .venv/bin/python "$variant" . "demo_$combo" app
-      # conftest 를 맞추기 전에는 그 세 시험이 실패해야 fixture 가 실제로 쓰인다는 뜻
+      # conftest 를 맞추기 전에는 그 시험들이 실패해야 fixture 가 실제로 쓰인다는 뜻
       expected=$'tests/test_wiring.py::test_subcommand_is_required_and_dispatched
+tests/test_wiring.py::test_dry_run_plan_common_part
 tests/test_wiring.py::test_service_install_dry_run_registers_bootstrap
 tests/test_wiring.py::test_service_run_repeats_and_writes_health_file'
       if .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_wiring.py -rf >"$out/$combo-variant.log" 2>&1; then

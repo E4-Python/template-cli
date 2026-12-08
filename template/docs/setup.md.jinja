@@ -48,6 +48,7 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
 - `tests/conftest.py` 앱 고유 구간의 `_TEST_ENV` 는 **모든 시험** 전에 환경변수로 들어간다. 설정 우선순위(환경변수 vs 설정 파일)를
   보는 시험은 `monkeypatch.delenv(...)` 로 그 변수를 먼저 지운다.
 - test_wiring 이 앱마다 달라지는 값은 conftest 의 `wiring_*` fixture 가 준다(본문을 고친다).
+  - `wiring_test_env`: test_wiring 시험에만 넣을 환경변수(본 동작 없이 설정 읽기·dry-run 에 필요한 값). 모든 시험에 넣을 값은 `_TEST_ENV`.
 {%- if app_commands %}
   - `wiring_subcommand_args`: 하위 명령의 필수 위치 인자(예 `{"batch": ["x.mp4"]}`). 서비스가 돌리는 명령에는 필수 위치 인자를 두지 않는다
     (service·background 가 위치 인자 없이 띄움).

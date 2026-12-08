@@ -42,6 +42,13 @@ COMMANDS = [{% for c in app_commands %}"{{ c }}"{% if not loop.last %}, {% endif
 RUN = [{% if run_command %}"{{ run_command }}"{% endif %}]
 
 
+@pytest.fixture(autouse=True)
+def _wiring_env(monkeypatch: pytest.MonkeyPatch, wiring_test_env: dict[str, str]) -> None:
+    """conftest 의 wiring_test_env(이 파일 시험에만 넣을 환경변수)를 넣음."""
+    for name, value in wiring_test_env.items():
+        monkeypatch.setenv(name, value)
+
+
 def _exit_code(argv: list[str]) -> int:
     """종료 코드(argparse 사용법 오류는 SystemExit 으로 옴)."""
     try:

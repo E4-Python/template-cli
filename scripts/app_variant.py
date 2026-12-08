@@ -2,7 +2,8 @@
 
 단계:
 - app: 앱 쪽만 고침. batch 필수 위치 인자, live 가 run_periodic 대신 자체 루프·자체 상태 형식
-  (원본이 없으면 실패, 3인자 health_status 로 판정), config 의 서비스용 엄격 검사(name 필수).
+  (원본이 없으면 실패, 3인자 health_status 로 판정), config 의 서비스용 엄격 검사(name 필수),
+  설정 파일이 없으면 환경변수 VARIANT_NAME 필요.
   conftest 를 안 고쳤으니 test_wiring 이 실패해야 한다.
 - conftest: conftest.py 앱 고유 구간의 wiring_* fixture 를 그 앱에 맞게 고침. 이제 통과해야 한다.
 
@@ -59,6 +60,15 @@ def health_status(target, max_age, args):
         "    del for_service  # 이 예시 설정은 환경변수를 읽지 않아 서비스용 검사가 같음\n",
         "",
     )
+    _replace(config, "import e4cli\n", "import os\n\nimport e4cli\n")
+    _replace(
+        config,
+        "    if path is None:\n        return AppConfig()\n",
+        "    if path is None:\n"
+        '        if not os.environ.get("VARIANT_NAME"):\n'
+        '            raise e4cli.ConfigError("설정 파일이 없으면 VARIANT_NAME 필요")\n'
+        "        return AppConfig()\n",
+    )
     _replace(
         config,
         "    try:\n        return _parse(data)\n",
@@ -70,6 +80,13 @@ def health_status(target, max_age, args):
 
 def apply_conftest(root: Path) -> None:
     conftest = root / "tests" / "conftest.py"
+    _replace(
+        conftest,
+        "    모든 시험에 넣을 값은 _TEST_ENV, 배선 시험(본 동작 없이 설정 읽기·dry-run)에만 필요한 값은 여기.\n"
+        '    """\n    return {}\n',
+        "    모든 시험에 넣을 값은 _TEST_ENV, 배선 시험(본 동작 없이 설정 읽기·dry-run)에만 필요한 값은 여기.\n"
+        '    """\n    return {"VARIANT_NAME": "x"}\n',
+    )
     _replace(conftest, "    return {}\n", '    return {"batch": ["x.mp4"]}\n')
     _replace(conftest, '    return ""\n', '    return "name: svc\\n"\n')
     _replace(

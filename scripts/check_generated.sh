@@ -18,7 +18,8 @@ combos=("$@")
 answers() {
   case "$1" in
     minimal) echo "has_config=false has_service=false has_docker=false" ;;
-    config) echo "has_config=true has_service=false has_docker=false" ;;
+    # config 는 package_name 을 배포 이름과 다르게 둬 wheel 이름(배포 이름 기준)·import 경로(package_name)가 섞이지 않는지 봄
+    config) echo "has_config=true has_service=false has_docker=false package_name=democfg" ;;
     service) echo "has_config=true has_service=true has_docker=false" ;;
     docker) echo "has_config=true has_service=true has_docker=true" ;;
     update) echo "has_config=false has_service=false has_docker=false" ;;
@@ -54,6 +55,11 @@ run_checks() {
 # 답을 바꿔 update: 앱 소유 파일(cli.py 등)을 그대로 둬도 _wiring.py·test_wiring.py 가 다시 만들어져 배선이 바뀌는지
 check_update() {
   local dest="$out/update" exe help
+  # update 는 생성 때의 _commit 을 다시 받아 비교하므로 커밋 안 한 변경(임시 커밋)으로는 못 돎
+  if [ -n "$(git -C "$root" status --porcelain)" ]; then
+    echo "[update] 템플릿에 커밋 안 한 변경이 있음: 커밋한 뒤 다시 실행" >&2
+    exit 1
+  fi
   echo "::group::[update] minimal 생성·설치"
   rm -rf "$dest"
   uvx "$copier" copy --quiet --defaults --vcs-ref HEAD -d app_name=demo-update \
@@ -145,6 +151,21 @@ check_one() {
 
   echo "::group::[$combo] ruff·pytest"
   run_checks "$dest"
+  echo "::endgroup::"
+
+  echo "::group::[$combo] wheel 이름과 설치 스크립트 패턴"
+  (
+    cd "$dest"
+    local dist="demo_$combo" built
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 uv build -q --wheel -o "$out/$combo-wheel"
+    built=$(basename "$(ls "$out/$combo-wheel"/*.whl)")
+    echo "빌드: $built"
+    [[ $built == "$dist"-* ]]
+    grep -q "^APP_GLOB='$dist-" scripts/install.sh
+    grep -q "\$AppGlob = '$dist-" scripts/install.ps1
+    grep -q "^        $dist-\*-win_amd64.whl" .github/workflows/release.yml
+    rm -rf "${out:?}/$combo-wheel"
+  )
   echo "::endgroup::"
   echo "[$combo] 통과"
 }

@@ -39,3 +39,41 @@ def _isolate_config_env(
     monkeypatch.setenv("XDG_STATE_HOME", str(state_root))
     monkeypatch.setenv("LOCALAPPDATA", str(state_root))
     return user_root
+{%- if app_commands or has_service %}
+
+
+# --- 앱 고유: test_wiring 이 앱에 맞춰 쓰는 값(fixture 본문을 앱 동작에 맞게 고침) ---
+{%- if app_commands %}
+@pytest.fixture
+def wiring_subcommand_args() -> dict[str, list[str]]:
+    """하위 명령별 필수 위치 인자(예 {"batch": ["x.mp4"]}). test_wiring 이 명령 이름 뒤에 붙임."""
+    return {}
+{%- endif %}
+{%- if has_service %}
+{%- if app_commands %}
+
+{% endif %}
+@pytest.fixture
+def wiring_config_text() -> str:
+    """service install 시험이 쓰는 설정 파일 내용(앱의 서비스용 엄격 검사를 통과하는 최소 설정)."""
+    return ""
+
+
+@pytest.fixture
+def wiring_service_setup() -> None:
+    """test_wiring 서비스 반복 시험 전 준비(기본 없음).
+
+    그 시험은 본 명령을 --duration 0.5 로 돌린 뒤 같은 상태 파일로 --health-check 가 0 인지 본다.
+    본 동작이 자체 루프(모델·네트워크)라 그대로 못 도는 앱은 여기서 모의 서버를 띄우거나
+    (monkeypatch 를 받아) 본 동작을 시험용으로 바꿔 앱 방식대로 상태 파일을 쓰게 한다.
+    """
+{%- endif %}
+
+
+# --- 앱 고유 끝 ---
+{%- endif %}
+
+
+# --- 앱 고유: 앱 fixture(모의 서버 등). 다른 파일(tests/<모듈>.py)에 두려면 여기에
+# pytest_plugins = ["<모듈>"] 를 적는다(docs/setup.md "시험 fixture") ---
+# --- 앱 고유 끝 ---

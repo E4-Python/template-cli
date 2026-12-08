@@ -14,12 +14,54 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
    - `{{ d.repo.split('/')[1] | upper | replace('-', '_') | replace('.', '_') }}_TOKEN`: `{{ d.repo }}` 읽기 토큰(CI 의 `uv sync`)
 {%- endfor %}
    - `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY`: 배포 저장소 쓰기용 조직 GitHub App(E4-Actions `python-wheels` 의 "공개 배포" 참고)
-5. 공개 배포 저장소 `{{ dist_repo }}` 를 만들고(E4-Actions `scripts/create_dist_repo.py`) GitHub App 설치 대상에 추가한다.
+5. 저장소 변수 `ARC_STATUS_URL`(조직 러너 상태 주소): `ci.yml`·`release.yml` 맨 앞
+   `runner` job(`E4-Actions/workflows/actions/pick-runner@v1`)이 역할(linux·linux-large·windows)→러너 라벨 map 을 만들어
+   나머지 job 의 `runs-on`·`runner_*` 입력에 준다. 없거나 응답이 실패하면 GitHub 기본 러너를 쓴다.
+6. 공개 배포 저장소 `{{ dist_repo }}` 를 만들고(E4-Actions `scripts/create_dist_repo.py`) GitHub App 설치 대상에 추가한다.
    README 원본은 이 저장소의 `dist/README.md`.
-6. 앱 소유 파일(`README.md`, `src/{{ package_name }}/cli.py`{% if has_config %}·`config.py`·`config.example.yaml`{% endif %}, `tests/test_cli.py`)에 앱 옵션·본 동작을 쓴다.
+7. 앱 소유 파일(`README.md`, `src/{{ package_name }}/cli.py`{% if has_config %}·`config.py`·`config.example.yaml`{% endif %}, `tests/test_cli.py`)에 앱 옵션·본 동작을 쓴다.
    e4cli 배선은 `src/{{ package_name }}/_wiring.py`·`tests/test_wiring.py` 가 답으로 관리하니 고치지 않는다.
    다른 템플릿 파일은 `# --- 앱 고유` 구간만 고치고, 그 밖을 고쳐야 하면 template-cli 에 먼저 반영한다.
-7. 첫 정식판은 `release.yml` 수동 실행(`dry_run` 으로 먼저 확인).
+8. 첫 정식판은 `release.yml` 수동 실행(`dry_run` 으로 먼저 확인).
+
+## `_wiring` 과 앱의 약속
+
+`_wiring.py` 는 앱 모듈의 아래 이름만 찾아 쓴다(없으면 기본 동작).
+
+| 앱 쪽 | 서명·값 | 쓰는 곳 |
+|---|---|---|
+| `cli.HANDLERS` | `{명령: 동작(args, config) -> 종료 코드}` | 하위 명령 답일 때 `cli._main` 이 고름 |
+| `config.load_config` | `load_config(path, source=None, *, for_service=False)` | 본 동작·dry-run(`for_service` 없이), service install 전 검사(`for_service=True`), background start 전 검사(`False`) |
+| 설정 오류 | `e4cli.ConfigError` 또는 그 하위 클래스 | 종료 코드 2. 메시지(경로·출처·안내 문구)가 그대로 출력됨 |
+| `config.launch_warnings` | `launch_warnings(loaded, for_service) -> list[str]` | service·background 시작 전 경고(실패시키려면 `load_config` 에서 오류를 낸다) |
+| `HEALTH_FILE_DEFAULT`(cli 또는 config) | 상태 파일 경로 | `--health-file`·`HEALTH_FILE` 이 없을 때. 없으면 사용자 상태 폴더의 `health.json` |
+| `HEALTH_MAX_AGE_DEFAULT`(cli 또는 config) | 초(float) | `--health-max-age`·`HEALTH_MAX_AGE` 가 없을 때. 없으면 60 |
+| `health_status`(cli 또는 config) | `health_status(상태 파일, 허용 초[, args]) -> (정상 여부, 출력 dict)` | `--health-check` 판정. 세 번째 인자를 받으면 args 를 넘김{% if has_config %}(`args.config` 는 `--config`·환경변수·사용자 폴더 순서로 찾은 경로){% endif %} |
+
+- `for_service=True` 는 서비스에 셸 환경변수가 없다는 뜻이다. 환경변수 없이도 읽히는지 같은 엄격한 검사를 이때 하고, 실패하면
+  안내 문구(예 "password_file 사용")를 넣은 `e4cli.ConfigError` 를 낸다. 경고로만 알리려면 `launch_warnings` 를 쓴다.
+- 옛 서명(`for_service` 없는 `load_config`, 두 인자 `health_status`)도 그대로 불린다.
+- `--help` 의 상태 파일·허용 초 기본값은 위 값을 반영한다.
+
+## 시험 fixture
+
+- `tests/conftest.py` 앱 고유 구간의 `_TEST_ENV` 는 **모든 시험** 전에 환경변수로 들어간다. 설정 우선순위(환경변수 vs 설정 파일)를
+  보는 시험은 `monkeypatch.delenv(...)` 로 그 변수를 먼저 지운다.
+- test_wiring 이 앱마다 달라지는 값은 conftest 의 `wiring_*` fixture 가 준다(본문을 고친다).
+{%- if app_commands %}
+  - `wiring_subcommand_args`: 하위 명령의 필수 위치 인자(예 `{"batch": ["x.mp4"]}`). 서비스가 돌리는 명령에는 필수 위치 인자를 두지 않는다
+    (service·background 가 위치 인자 없이 띄움).
+{%- endif %}
+{%- if has_service %}
+  - `wiring_config_text`: service install 시험의 설정 파일 내용. 앱의 서비스용 엄격 검사(`for_service=True`)를 통과하는 최소 설정을 준다.
+  - `wiring_service_setup`: 서비스 반복 시험(본 명령 `--duration 0.5` → 같은 파일로 `--health-check` 가 0) 전 준비. 본 동작이
+    자체 루프(모델·네트워크)라 그대로 못 돌면 모의 서버를 띄우거나 `monkeypatch` 로 본 동작을 시험용으로 바꿔, 앱 방식대로 상태 파일을
+    쓰게 한다. `_wiring.run_periodic` 을 쓰지 않아도 된다.
+{%- endif %}
+- 앱 fixture(모의 서버, 비밀값 폴더 격리 등)는 conftest 맨 아래 "앱 fixture" 구간에 두거나, 길면 `tests/<모듈>.py` 로 옮기고
+  그 구간에 `pytest_plugins = ["<모듈>"]` 를 적는다.
+- 기존 저장소를 이 템플릿으로 옮길 때: 원래 `tests/conftest.py` 의 fixture 를 위처럼 앱 fixture 구간이나 별도 모듈로 옮기고,
+  격리할 환경변수는 `_CONFIG_ENV`, 시험용 값은 `_TEST_ENV` 로 옮긴다. 구간 밖(관리 부분)은 고치지 않는다.
 
 ## 템플릿 갱신
 
@@ -32,10 +74,13 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
 - `has_config` 를 켜면: `config.py`·`config.example.yaml` 이 새로 생긴다(없던 파일이라). 설정 항목을 채운다.
 - `has_service` 를 켜면: `cli.py` 의 본 동작에서 `_wiring.run_periodic(args, tick, config.interval_seconds)` 를 부르고,
   `config.py`·`config.example.yaml` 에 반복 주기 항목(`interval_seconds`)을 더한다. 안 하면 본 동작이 한 번 돌고 끝나
-  `tests/test_wiring.py` 의 서비스 반복 시험이 실패한다. 상태 판정을 바꾸려면 `cli.py` 나 `config.py` 에
-  `health_status(상태 파일, 허용 초) -> (정상 여부, 출력 dict)` 를 두고, `tick` 이 dict 를 돌려주면 상태 파일에 함께 쓰인다.
+  `tests/test_wiring.py` 의 서비스 반복 시험이 실패한다. 상태 판정·기본값을 바꾸려면 위 "`_wiring` 과 앱의 약속" 의
+  `health_status`·`HEALTH_FILE_DEFAULT`·`HEALTH_MAX_AGE_DEFAULT` 를 두고, `tick` 이 dict 를 돌려주면 상태 파일에 함께 쓰인다.
 - `subcommands` 를 update 로 바꾸면: 파서·하위 명령 등록은 `_wiring.py` 가 바뀌지만 앱 소유 `cli.py` 는 그대로라,
   새 명령의 동작 함수를 직접 만들어 `HANDLERS` 에 더하고 뺀 명령은 지운다(없으면 그 명령이 KeyError 로 끝남).
 - 시험 환경: 본 동작이 설정 없이 돌려면 필요한 환경변수를 `tests/conftest.py` 앱 고유 구간의 `_TEST_ENV` 에 둔다
   (모든 시험 전에 설정됨, 예 `{"RTSP_BASE_URL": "rtsp://192.0.2.1/cam"}`). test_wiring 의 서비스 반복 시험도 이걸 쓴다.
+- v0.1.1 로 올릴 때: `config.load_config` 에 `*, for_service: bool = False` 를 더하면 서비스용 엄격 검사를 `launch_warnings` 에서
+  다시 읽는 대신 거기서 할 수 있다. `set_defaults` 로 바꾸던 헬스 기본값은 `HEALTH_FILE_DEFAULT`·`HEALTH_MAX_AGE_DEFAULT` 로,
+  test_wiring 용 우회(전용 fixture, 필수 인자를 `nargs="*"` 로 푼 것)는 `wiring_*` fixture 로 옮긴다.
 

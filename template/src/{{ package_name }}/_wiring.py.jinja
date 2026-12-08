@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 {%- if has_service %}
+import inspect
 import json
 {%- endif %}
 import logging
@@ -49,6 +50,8 @@ SERVICE_COMMAND: str | None = {% if has_service and app_commands %}"{{ service_c
 # 본 동작을 띄우는 명령줄(안내 문구용)
 RUN_LINE = "{{ run_line }}"
 {%- if has_service %}
+# 상태 파일 기본값. 앱 cli·config 모듈에 HEALTH_FILE_DEFAULT·HEALTH_MAX_AGE_DEFAULT 가
+# 있으면 그 값
 HEALTH_FILE_NAME = "health.json"
 DEFAULT_HEALTH_MAX_AGE = 60.0
 {%- endif %}
@@ -96,55 +99,106 @@ def _positive_float(raw: str) -> float:
     return value
 
 
-def health_file(args: argparse.Namespace) -> Path:
-    """상태 파일 경로: --health-file > 환경변수 HEALTH_FILE > 사용자 상태 폴더의 health.json."""
-    if args.health_file is not None:
-        return args.health_file
-    env = os.environ.get("HEALTH_FILE")
-    return Path(env) if env else e4cli.user_state_dir(APP) / HEALTH_FILE_NAME
-
-
-def health_max_age(args: argparse.Namespace) -> float:
-    """허용 경과 초: --health-max-age > 환경변수 HEALTH_MAX_AGE(양수) > 기본 60."""
-    if args.health_max_age is not None:
-        return args.health_max_age
-    raw = os.environ.get("HEALTH_MAX_AGE", "")
-    try:
-        value = float(raw) if raw else DEFAULT_HEALTH_MAX_AGE
-    except ValueError:
-        logger.warning("HEALTH_MAX_AGE 숫자 아님(%r): 기본 %g초", raw, DEFAULT_HEALTH_MAX_AGE)
-        return DEFAULT_HEALTH_MAX_AGE
-    return value if value > 0 else DEFAULT_HEALTH_MAX_AGE
-
-
-HealthStatus = Callable[[Path, float], tuple[bool, dict[str, Any]]]
-
-
-def _app_health_status() -> HealthStatus | None:
-    """앱 판정 훅: cli 또는 config 모듈의 health_status(상태 파일, 허용 초).
-
-    돌려주는 값은 (정상 여부, 출력에 더할 dict).
-    """
-    for name in ("cli", "config"):
+def _app_attr(name: str) -> Any:
+    """앱 cli → config 모듈 순서로 찾은 속성(없으면 None). 앱이 기본값·훅을 두는 곳."""
+    for module_name in ("cli", "config"):
         try:
-            module = import_module(f"{PACKAGE}.{name}")
+            module = import_module(f"{PACKAGE}.{module_name}")
         except ModuleNotFoundError as exc:
-            if exc.name != f"{PACKAGE}.{name}":
+            if exc.name != f"{PACKAGE}.{module_name}":
                 raise
             continue
-        hook = getattr(module, "health_status", None)
-        if callable(hook):
-            return hook
+        value = getattr(module, name, None)
+        if value is not None:
+            return value
     return None
 
 
+def default_health_file() -> Path:
+    """HEALTH_FILE·--health-file 이 없을 때 상태 파일.
+
+    앱 HEALTH_FILE_DEFAULT, 없으면 사용자 상태 폴더의 health.json.
+    """
+    app_default = _app_attr("HEALTH_FILE_DEFAULT")
+    if app_default is not None:
+        return Path(app_default)
+    return e4cli.user_state_dir(APP) / HEALTH_FILE_NAME
+
+
+def default_health_max_age() -> float:
+    """HEALTH_MAX_AGE·--health-max-age 가 없을 때 허용 초(앱 HEALTH_MAX_AGE_DEFAULT, 없으면 60)."""
+    app_default = _app_attr("HEALTH_MAX_AGE_DEFAULT")
+    return DEFAULT_HEALTH_MAX_AGE if app_default is None else float(app_default)
+
+
+def health_file(args: argparse.Namespace) -> Path:
+    """상태 파일 경로: --health-file > 환경변수 HEALTH_FILE > default_health_file()."""
+    if args.health_file is not None:
+        return args.health_file
+    env = os.environ.get("HEALTH_FILE")
+    return Path(env) if env else default_health_file()
+
+
+def health_max_age(args: argparse.Namespace) -> float:
+    """허용 경과 초: --health-max-age > 환경변수 HEALTH_MAX_AGE(양수) > default_health_max_age()."""
+    if args.health_max_age is not None:
+        return args.health_max_age
+    default = default_health_max_age()
+    raw = os.environ.get("HEALTH_MAX_AGE", "")
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        logger.warning("HEALTH_MAX_AGE 숫자 아님(%r): 기본 %g초", raw, default)
+        return default
+    return value if value > 0 else default
+
+
+# 앱 판정 훅: health_status(상태 파일, 허용 초[, args]) → (정상 여부, 출력에 더할 dict)
+HealthStatus = Callable[..., tuple[bool, dict[str, Any]]]
+
+
+def _app_health_status() -> HealthStatus | None:
+    """앱 판정 훅(cli 또는 config 모듈의 health_status), 없으면 None."""
+    hook = _app_attr("health_status")
+    return hook if callable(hook) else None
+
+
+def _accepts(func: Callable[..., Any], *args: Any, **kwargs: Any) -> bool:
+    """func 가 이 인자를 받는 서명인지(옛 서명 앱 훅·로더와의 호환 판단)."""
+    try:
+        inspect.signature(func).bind(*args, **kwargs)
+    except TypeError:
+        return False
+    except ValueError:  # 서명을 못 읽는 내장 함수: 새 서명으로 봄
+        return True
+    return True
+
+
+def _hook_args(args: argparse.Namespace) -> argparse.Namespace:
+    """훅에 넘길 인자 사본{% if has_config %}(헬스 확인은 설정 찾기 전에 돌아 --config 를 여기서 찾아 채움){% endif %}."""
+    resolved = argparse.Namespace(**vars(args))
+{%- if has_config %}
+    location = e4cli.find_config(APP, args.config)
+    resolved.config = location.path if location else None
+    resolved.config_source = location.source if location else None
+{%- endif %}
+    return resolved
+
+
 def health_check(args: argparse.Namespace) -> tuple[bool, dict[str, Any]]:
-    """--health-check: 앱 훅(health_status)이 있으면 그 판정, 없으면 상태 파일 갱신 시각."""
+    """--health-check: 앱 훅(health_status)이 있으면 그 판정, 없으면 상태 파일 갱신 시각.
+
+    훅이 세 번째 인자를 받으면 args(설정 경로 등)도 넘긴다(두 인자 훅도 그대로 동작).
+    """
     target = health_file(args)
     max_age = health_max_age(args)
     hook = _app_health_status()
     if hook is not None:
-        ok, detail = hook(target, max_age)
+        hook_args = _hook_args(args)
+        if _accepts(hook, target, max_age, hook_args):
+            ok, detail = hook(target, max_age, hook_args)
+        else:
+            ok, detail = hook(target, max_age)
         return ok, {"health_file": str(target), **detail}
     try:
         age = time.time() - target.stat().st_mtime
@@ -174,16 +228,23 @@ def write_health(target: Path, detail: Mapping[str, Any] | None = None) -> None:
 
 
 def check_config_for_launch(config_path: Path, for_service: bool) -> list[str]:
-    """service·background 시작 전 설정 검사, 경고 목록 반환.
+    """service(for_service=True)·background 시작 전 설정 검사, 경고 목록 반환.
 
-    config.launch_warnings 가 있으면 불러 경고를 받는다.
+    config.load_config(path, source, *, for_service) 로 읽는다: 서비스에는 셸 환경변수가 없으므로
+    앱이 for_service 일 때 더 엄격히 검사해 e4cli.ConfigError 를 내면 등록이 종료 코드 2 로
+    실패하고 그 메시지(앱의 안내 문구)가 그대로 나온다. for_service 를 받지 않는 옛 서명도 부른다.
+    읽은 뒤 config.launch_warnings(loaded, for_service) 가 있으면 경고를 받는다.
     """
     from {{ package_name }} import config as app_config
 
+    loader = app_config.load_config
+    extra = {"for_service": for_service}
+    if not _accepts(loader, config_path, None, **extra):
+        extra = {}
     try:
-        loaded = app_config.load_config(config_path)
+        loaded = loader(config_path, None, **extra)
     except e4cli.ConfigError as exc:
-        raise e4cli.ConfigCheckError(f"설정 검사 실패: {exc}") from None
+        raise e4cli.ConfigCheckError(str(exc)) from None
     warn = getattr(app_config, "launch_warnings", None)
     return list(warn(loaded, for_service)) if warn else []
 
@@ -250,6 +311,7 @@ def add_common(parser: argparse.ArgumentParser, *, service: bool = False) -> Non
             "--duration",
             type=_positive_float,
             default=None,
+            metavar="SECONDS",
             help="최대 실행 시간(초, 없으면 정지 요청·Ctrl+C 까지)",
         )
         e4cli.add_health(parser, health_check, help="상태 파일 확인 후 종료")
@@ -257,15 +319,22 @@ def add_common(parser: argparse.ArgumentParser, *, service: bool = False) -> Non
             "--health-file",
             type=Path,
             default=None,
-            help="상태 파일 경로(기본 환경변수 HEALTH_FILE, 없으면 사용자 상태 폴더의 health.json)",
+            metavar="PATH",
+            # argparse 도움말에서 % 는 서식 문자라 경로의 % 를 겹침
+            help=(
+                "상태 파일 경로(기본 환경변수 HEALTH_FILE, 없으면 "
+                + str(default_health_file()).replace("%", "%%")
+                + ")"
+            ),
         )
         parser.add_argument(
             "--health-max-age",
             type=_positive_float,
             default=None,
+            metavar="SECONDS",
             help=(
                 "상태 파일이 이 초 안에 갱신됐으면 정상"
-                f"(기본 환경변수 HEALTH_MAX_AGE, 없으면 {DEFAULT_HEALTH_MAX_AGE:g})"
+                f"(기본 환경변수 HEALTH_MAX_AGE, 없으면 {default_health_max_age():g})"
             ),
         )
 {%- else %}

@@ -29,6 +29,11 @@ origin=$(docker run --rm --entrypoint sh "$image" -c \
 if [ -n "$origin" ]; then echo "비공개 저장소 주소 남음: $origin" >&2; exit 1; fi
 
 # 런타임 이미지에 binutils 가 없어 .so 를 러너로 꺼내 검사한다
+# ARC 러너(arc-linux-*)에는 binutils 가 없어 없을 때만 설치한다(GitHub 러너는 건너뜀)
+if ! command -v readelf >/dev/null || ! command -v nm >/dev/null; then
+  sudo apt-get update -q
+  sudo apt-get install -y -q --no-install-recommends binutils
+fi
 cid=$(docker create "$image")
 work=$(mktemp -d)
 for pkg in $pkgs; do docker cp "$cid:$site/$pkg" "$work/$pkg"; done

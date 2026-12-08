@@ -183,10 +183,34 @@ check_one() {
     (
       cd "$dest"
       cli="src/demo_$combo/cli.py"
-      # 늘 비정상이라 답하는 훅: 기본 판정 시험이 훅을 끄지 않으면 실패함
+      # 늘 비정상이라 답하는 훅: 기본 판정 시험이 훅을 끄지 않으면 실패함(서비스 반복 시험은
+      # 앱 훅으로 판정하는 게 맞아 뺌)
       printf '\n\ndef health_status(target, max_age):\n    return False, {"detail": "hook"}\n' >>"$cli"
-      .venv/bin/python -m pytest -q tests/test_wiring.py
+      .venv/bin/python -m pytest -q tests/test_wiring.py \
+        --deselect tests/test_wiring.py::test_service_run_repeats_and_writes_health_file
       git checkout -q -- "$cli"
+    )
+    echo "::endgroup::"
+  fi
+
+  if [ "$combo" = sub ]; then
+    echo "::group::[$combo] 다른 앱 모양(필수 위치 인자·자체 루프·서비스용 엄격 검사)을 conftest fixture 로 맞춤"
+    (
+      cd "$dest"
+      local variant="$root/scripts/app_variant.py" expected
+      .venv/bin/python "$variant" . "demo_$combo" app
+      # conftest 를 맞추기 전에는 그 세 시험이 실패해야 fixture 가 실제로 쓰인다는 뜻
+      expected=$'tests/test_wiring.py::test_subcommand_is_required_and_dispatched
+tests/test_wiring.py::test_service_install_dry_run_registers_bootstrap
+tests/test_wiring.py::test_service_run_repeats_and_writes_health_file'
+      if .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_wiring.py -rf >"$out/$combo-variant.log" 2>&1; then
+        echo "conftest 를 안 고쳤는데 통과함" >&2
+        exit 1
+      fi
+      diff <(grep -oE '^FAILED [^ ]+' "$out/$combo-variant.log" | cut -d' ' -f2 | sort) <(sort <<<"$expected")
+      .venv/bin/python "$variant" . "demo_$combo" conftest
+      .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_wiring.py
+      git checkout -q -- src tests
     )
     echo "::endgroup::"
   fi

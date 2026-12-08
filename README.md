@@ -83,7 +83,7 @@ my-app live --health-check                   # 헬스는 서비스가 돌리는 
 
 ```bash
 git config core.hooksPath .githooks
-scripts/check_generated.sh                 # 조합 4개 전부(minimal·config·service·docker)
+scripts/check_generated.sh                 # 전부(minimal·config·service·docker·sub·update·update-sub)
 scripts/check_generated.sh docker          # 하나만
 scripts/check_generated.sh sub             # 설정+서비스+도커+앱 하위 명령(live,batch)
 scripts/check_generated.sh update          # 답 바꿔 update(minimal → has_config → has_service)

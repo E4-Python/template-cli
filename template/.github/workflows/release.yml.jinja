@@ -139,6 +139,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      map: {% raw %}${{ steps.pick.outputs.map }}{% endraw %}
+    steps:
+      - id: pick
+        uses: E4-Actions/workflows/actions/pick-runner@v1
+        with:
+          status_url: {% raw %}${{ vars.ARC_STATUS_URL }}{% endraw %}
+
   version:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -160,12 +172,15 @@ jobs:
 
   dev:
     name: dev wheels
-    needs: version
+    needs: [runner, version]
     if: github.ref == 'refs/heads/main'
     uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
     permissions:
       contents: write
     with:
+      runner_linux: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
+      runner_windows: {% raw %}${{ fromJSON(needs.runner.outputs.map).windows }}{% endraw %}
+      runner_dist: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
 {%- raw %}
       ref: ${{ needs.version.outputs.sha }}
       version: ${{ needs.version.outputs.python }}
@@ -190,12 +205,13 @@ jobs:
 
   dev-image:
     name: dev image
-    needs: [version, dev]
+    needs: [runner, version, dev]
     uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
     permissions:
       contents: read
       packages: write
     with:
+      runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
 {%- raw %}
       ref: ${{ needs.version.outputs.sha }}
       version: ${{ needs.version.outputs.python }}
@@ -210,12 +226,13 @@ jobs:
 
   prune:
     name: prune dev
-    needs: [dev{% if has_docker %}, dev-image{% endif %}]
+    needs: [runner, dev{% if has_docker %}, dev-image{% endif %}]
     uses: E4-Actions/workflows/.github/workflows/prune-dev.yml@v1
     permissions:
       contents: write
       packages: write
     with:
+      runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
       keep: 5
       dry_run: false
 {%- if has_docker %}
@@ -225,7 +242,7 @@ jobs:
 
   tagged:
     name: release wheels (tag)
-    needs: version
+    needs: [runner, version]
     if: startsWith(github.ref, 'refs/tags/v') && needs.version.outputs.is_release == 'true'
     uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
     permissions:
@@ -235,6 +252,9 @@ jobs:
       dist_app_id: ${{ secrets.DIST_APP_ID }}
       dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
     with:
+      runner_linux: ${{ fromJSON(needs.runner.outputs.map).linux }}
+      runner_windows: ${{ fromJSON(needs.runner.outputs.map).windows }}
+      runner_dist: ${{ fromJSON(needs.runner.outputs.map).linux }}
       ref: ${{ needs.version.outputs.sha }}
       version: ${{ needs.version.outputs.python }}
       channel: release
@@ -246,12 +266,13 @@ jobs:
 
   tagged-image:
     name: release image (tag)
-    needs: [version, tagged]
+    needs: [runner, version, tagged]
     uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
     permissions:
       contents: read
       packages: write
     with:
+      runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
 {%- raw %}
       ref: ${{ needs.version.outputs.sha }}
       version: ${{ needs.version.outputs.python }}
@@ -265,16 +286,18 @@ jobs:
 {%- endif %}
 
   cut:
+    needs: runner
     if: github.event_name == 'workflow_dispatch'
     uses: E4-Actions/workflows/.github/workflows/cut-release.yml@v1
     permissions:
       contents: write
     with:
+      runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
       dry_run: {% raw %}${{ inputs.dry_run }}{% endraw %}
 
   cut-build:
     name: release wheels (cut)
-    needs: cut
+    needs: [runner, cut]
     if: github.event_name == 'workflow_dispatch' && inputs.dry_run == false
     uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
     permissions:
@@ -284,6 +307,9 @@ jobs:
       dist_app_id: ${{ secrets.DIST_APP_ID }}
       dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
     with:
+      runner_linux: ${{ fromJSON(needs.runner.outputs.map).linux }}
+      runner_windows: ${{ fromJSON(needs.runner.outputs.map).windows }}
+      runner_dist: ${{ fromJSON(needs.runner.outputs.map).linux }}
       ref: ${{ needs.cut.outputs.sha }}
       version: ${{ needs.cut.outputs.version }}
       channel: release
@@ -295,12 +321,13 @@ jobs:
 
   cut-image:
     name: release image (cut)
-    needs: [cut, cut-build]
+    needs: [runner, cut, cut-build]
     uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
     permissions:
       contents: read
       packages: write
     with:
+      runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
 {%- raw %}
       ref: ${{ needs.cut.outputs.sha }}
       version: ${{ needs.cut.outputs.version }}

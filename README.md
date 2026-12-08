@@ -70,12 +70,17 @@ my-app live --health-check                   # 헬스는 서비스가 돌리는 
 - `has_config` 를 켜면: `config.py`·`config.example.yaml` 이 새로 생긴다(없던 파일이라). 설정 항목을 채운다.
 - `has_service` 를 켜면: `cli.py` 의 본 동작에서 `_wiring.run_periodic(args, tick, config.interval_seconds)` 를 부르고,
   `config.py`·`config.example.yaml` 에 반복 주기 항목(`interval_seconds`)을 더한다. 안 하면 본 동작이 한 번 돌고 끝나
-  `tests/test_wiring.py` 의 서비스 반복 시험이 실패한다. 상태 판정을 바꾸려면 `cli.py` 나 `config.py` 에
-  `health_status(상태 파일, 허용 초) -> (정상 여부, 출력 dict)` 를 두고, `tick` 이 dict 를 돌려주면 상태 파일에 함께 쓰인다.
+  `tests/test_wiring.py` 의 서비스 반복 시험이 실패한다. 상태 판정·기본값을 바꾸려면 `cli.py` 나 `config.py` 에
+  `health_status(상태 파일, 허용 초[, args]) -> (정상 여부, 출력 dict)`·`HEALTH_FILE_DEFAULT`·`HEALTH_MAX_AGE_DEFAULT` 를 두고,
+  `tick` 이 dict 를 돌려주면 상태 파일에 함께 쓰인다.
 - `subcommands` 를 update 로 바꾸면: 파서·하위 명령 등록은 `_wiring.py` 가 바뀌지만 앱 소유 `cli.py` 는 그대로라,
   새 명령의 동작 함수를 직접 만들어 `HANDLERS` 에 더하고 뺀 명령은 지운다(없으면 그 명령이 KeyError 로 끝남).
 - 시험 환경: 본 동작이 설정 없이 돌려면 필요한 환경변수를 `tests/conftest.py` 앱 고유 구간의 `_TEST_ENV` 에 둔다
   (모든 시험 전에 설정됨, 예 `{"RTSP_BASE_URL": "rtsp://192.0.2.1/cam"}`). test_wiring 의 서비스 반복 시험도 이걸 쓴다.
+
+`_wiring` 이 앱에서 찾는 이름(`HANDLERS`, `load_config(path, source=None, *, for_service=False)` 와 `e4cli.ConfigError`,
+`launch_warnings`, 헬스 기본값·훅)과 test_wiring 이 앱에 맞추는 conftest fixture(`wiring_subcommand_args`·`wiring_config_text`·
+`wiring_service_setup`·`wiring_test_env`, 앱 fixture 구간·`pytest_plugins`)는 생성물의 `docs/setup.md` "`_wiring` 과 앱의 약속"·"시험 fixture" 에 적는다.
 
 저장소 secret 목록처럼 답(`dist_deps`)에 따라 바뀌는 안내는 앱 소유 README 가 아니라 배선 쪽 문서 `docs/setup.md` 에 둔다.
 
@@ -95,7 +100,10 @@ wheel(SHA256SUMS 대조, Python 3.15) 설치 → `ruff check`·`ruff format --ch
 `update`·`update-sub` 는 minimal 로 생성·커밋한 뒤 `copier update -d has_config=true`, 이어서 `-d has_service=true` 를 하고 단계마다
 `--help` 의 `--config`·`init`(·`service`), `init <폴더>` 의 파일 생성, 검사(ruff·pytest, test_wiring 포함)를 확인한다. has_service 를 켠 뒤에는 앱 소유 cli.py 를 안 고친 상태에서
 서비스 반복 시험이 실패하는지 본 다음, 같은 답으로 새로 만든 앱 소유 파일로 바꿔(docs/setup.md 안내대로 고친 셈) 통과를 확인한다.
-서비스 조합은 앱 소유 `cli.py` 에 늘 비정상이라 답하는 `health_status` 훅을 더한 상태로도 `tests/test_wiring.py` 가 통과하는지 본다.
+서비스 조합은 앱 소유 `cli.py` 에 늘 비정상이라 답하는 `health_status` 훅을 더한 상태로도 `tests/test_wiring.py` 가 통과하는지 본다
+(서비스 반복 시험은 앱 훅으로 판정하는 게 맞아 뺀다).
+`sub` 조합은 `scripts/app_variant.py` 로 앱을 다른 모양(batch 필수 위치 인자, live 가 자체 루프·자체 상태 형식·세 인자 훅,
+서비스용 엄격 검사, 설정 파일 없을 때 환경변수 필요)으로 바꿔 conftest 를 안 고치면 해당 시험 네 개가 실패하고, `wiring_*` fixture 만 고치면 test_wiring 이 통과하는지 본다.
 CI(`.github/workflows/ci.yml`)도 같은 스크립트를 조합별 job 으로 돌린다.
 
 ## 판

@@ -4,8 +4,10 @@
 없는지 확인한다. 앱 본 동작(cli._main)은 타지 않는다: 파서는 cli.build_parser, 실행은
 e4cli.run 에 시험용 main 을 넘긴다.
 {%- if has_service %}
-예외는 서비스 반복 시험 하나(본 동작이 _wiring.run_periodic 으로 상태 파일을 쓰는지)다.
+예외는 서비스 반복 시험 하나(본 동작이 쓴 상태 파일을 --health-check 가 정상으로 보는지)다.
 {%- endif %}
+앱마다 다른 값(하위 명령 필수 인자, 시험용 설정, 서비스 시험 준비)은 conftest.py 앱 고유 구간의
+wiring_* fixture 가 준다.
 """
 
 from __future__ import annotations
@@ -38,6 +40,13 @@ ENV_CONFIG = "{{ app_name | upper | replace('-', '_') }}_CONFIG"
 # 앱 하위 명령(비면 단일 명령)과 본 동작·서비스가 붙는 명령 앞부분
 COMMANDS = [{% for c in app_commands %}"{{ c }}"{% if not loop.last %}, {% endif %}{% endfor %}]
 RUN = [{% if run_command %}"{{ run_command }}"{% endif %}]
+
+
+@pytest.fixture(autouse=True)
+def _wiring_env(monkeypatch: pytest.MonkeyPatch, wiring_test_env: dict[str, str]) -> None:
+    """conftest 의 wiring_test_env(이 파일 시험에만 넣을 환경변수)를 넣음."""
+    for name, value in wiring_test_env.items():
+        monkeypatch.setenv(name, value)
 
 
 def _exit_code(argv: list[str]) -> int:
@@ -103,12 +112,14 @@ def test_common_options_on_each_command(capsys) -> None:
 {%- if app_commands %}
 
 
-def test_subcommand_is_required_and_dispatched(capsys) -> None:
+def test_subcommand_is_required_and_dispatched(
+    capsys, wiring_subcommand_args: dict[str, list[str]]
+) -> None:
     assert _exit_code([]) == 2
     assert _exit_code(["no-such-command"]) == 2
     capsys.readouterr()
     for name in COMMANDS:
-        assert _prepared([name]).command == name
+        assert _prepared([name, *wiring_subcommand_args.get(name, [])]).command == name
 
 
 @pytest.mark.parametrize("name", ["init", "service", "background"])
@@ -211,9 +222,11 @@ def test_load_config_yaml_error_names_path_and_source(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Linux systemd 유닛 본문 확인(Windows 는 작업 XML)")
-def test_service_install_dry_run_registers_bootstrap(tmp_path: Path, capsys) -> None:
+def test_service_install_dry_run_registers_bootstrap(
+    tmp_path: Path, capsys, wiring_config_text: str
+) -> None:
     cfg = tmp_path / "c.yaml"
-    cfg.write_text("", encoding="utf-8")
+    cfg.write_text(wiring_config_text, encoding="utf-8")
     rc = main(["service", "install", "--config", str(cfg), "--verbose", "--dry-run"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
@@ -235,6 +248,49 @@ def test_service_install_rejects_bad_config_with_path(tmp_path: Path, capsys) ->
     cfg.write_text("name: [unclosed\n", encoding="utf-8")
     assert main(["service", "install", "--config", str(cfg), "--dry-run"]) == 2
     assert str(cfg) in capsys.readouterr().err
+
+
+def test_service_install_strict_check_fails_with_app_message(
+    tmp_path: Path, monkeypatch, capsys, wiring_config_text: str
+) -> None:
+    """service install 은 load_config(for_service=True) 로 읽음, 오류는 종료 코드 2·앱 문구."""
+    from {{ package_name }} import config as app_config
+
+    calls: list[bool] = []
+
+    def load_config(path: Path | None, source: str | None = None, *, for_service: bool = False):
+        calls.append(for_service)
+        if for_service:
+            raise e4cli.ConfigError(f"{path}: 앱 안내(서비스에는 셸 환경변수가 없음)")
+        return None
+
+    monkeypatch.setattr(app_config, "load_config", load_config)
+    monkeypatch.setattr(app_config, "launch_warnings", lambda loaded, service: [], raising=False)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(wiring_config_text, encoding="utf-8")
+    assert main(["service", "install", "--config", str(cfg), "--dry-run"]) == 2
+    assert f"{cfg}: 앱 안내(서비스에는 셸 환경변수가 없음)" in capsys.readouterr().err
+    assert calls == [True]
+
+
+def test_service_install_accepts_loader_without_for_service(
+    tmp_path: Path, monkeypatch, capsys, wiring_config_text: str
+) -> None:
+    """for_service 를 받지 않는 옛 서명 load_config(path, source) 도 그대로 부름."""
+    from {{ package_name }} import config as app_config
+
+    calls: list[Path | None] = []
+
+    def load_config(path: Path | None, source: str | None = None):
+        calls.append(path)
+
+    monkeypatch.setattr(app_config, "load_config", load_config)
+    monkeypatch.setattr(app_config, "launch_warnings", lambda loaded, service: [], raising=False)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(wiring_config_text, encoding="utf-8")
+    assert main(["service", "install", "--config", str(cfg), "--dry-run"]) == 0
+    capsys.readouterr()
+    assert calls == [cfg]
 
 
 @pytest.fixture
@@ -299,18 +355,75 @@ def test_app_health_status_hook_decides(tmp_path: Path, monkeypatch, capsys) -> 
     assert calls == [(str(health), 7.0)]
 
 
-def test_service_run_repeats_and_writes_health_file(tmp_path: Path) -> None:
-    """서비스 본 동작이 _wiring.run_periodic 으로 돌아 상태 파일을 쓰고 --duration 에 끝남.
+@pytest.mark.usefixtures("default_health")
+def test_app_health_defaults_used_in_help_and_check(tmp_path: Path, monkeypatch, capsys) -> None:
+    """앱 HEALTH_FILE_DEFAULT·HEALTH_MAX_AGE_DEFAULT 가 --help 와 --health-check 기본값이 됨."""
+    from {{ package_name }} import cli
+
+    health = tmp_path / "app-default-health.json"
+    monkeypatch.setattr(cli, "HEALTH_FILE_DEFAULT", str(health), raising=False)
+    monkeypatch.setattr(cli, "HEALTH_MAX_AGE_DEFAULT", 5.0, raising=False)
+    # 도움말은 줄바꿈 위치가 터미널 폭에 따라 달라 공백을 빼고 비교
+    compact = "".join(_help(capsys, *RUN).split())
+    assert "".join(str(health).split()) in compact
+    assert "HEALTH_MAX_AGE,없으면5)" in compact
+
+    health.write_text("{}", encoding="utf-8")
+    old = time.time() - 30
+    os.utime(health, (old, old))
+    assert main([*RUN, "--health-check"]) == 1
+    assert json.loads(capsys.readouterr().out)["health_file"] == str(health)
+    os.utime(health, None)
+    assert main([*RUN, "--health-check"]) == 0
+    capsys.readouterr()
+
+
+def test_app_health_status_hook_receives_args(tmp_path: Path, monkeypatch, capsys) -> None:
+    """세 인자 훅은 args 도 받음{% if has_config %}(--config 를 환경변수·사용자 폴더까지 찾아 채운 값){% endif %}."""
+    from {{ package_name }} import cli
+
+    seen: list[argparse.Namespace] = []
+
+    def health_status(target: Path, max_age: float, args: argparse.Namespace):
+        seen.append(args)
+        return True, {"detail": "앱 판정"}
+
+    monkeypatch.setattr(cli, "health_status", health_status, raising=False)
+{%- if has_config %}
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_FILE", str(cfg))
+{%- endif %}
+    health = tmp_path / "health.json"
+    assert main([*RUN, "--health-check", "--health-file", str(health)]) == 0
+    capsys.readouterr()
+    (args,) = seen
+    assert args.health_file == health
+{%- if has_config %}
+    assert (args.config, args.config_source) == (cfg, "env:CONFIG_FILE")
+{%- endif %}
+
+
+def test_service_run_repeats_and_writes_health_file(
+    tmp_path: Path, capsys, wiring_service_setup: bool
+) -> None:
+    """서비스 본 동작이 상태 파일을 쓰고 --duration 에 끝남, 그 파일로 --health-check 정상.
 
     has_service 를 켰는데 실패하면 cli.py 가 run_periodic 을 부르는지, config.py·예시 설정에
-    반복 주기(interval_seconds)가 있는지 본다(docs/setup.md "템플릿 갱신"). 본 동작에 필요한
+    반복 주기(interval_seconds)가 있는지 본다(docs/setup.md "템플릿 갱신"). 자체 루프를 쓰는 앱은
+    conftest.py 의 wiring_service_setup 에서 모의 서버·시험용 동작을 준비한다. 본 동작에 필요한
     시험용 환경변수는 conftest.py 의 _TEST_ENV 에 둔다.
     """
     health = tmp_path / "health.json"
     started = time.monotonic()
     assert main([*RUN, "--duration", "0.5", "--health-file", str(health)]) == 0
     assert time.monotonic() - started < 10
-    payload = json.loads(health.read_text(encoding="utf-8"))
-    assert payload["status"]
-    assert isinstance(payload["updated_epoch"], float)
+    assert health.is_file()
+    capsys.readouterr()
+    rc = main([*RUN, "--health-check", "--health-file", str(health)])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["health_file"] == str(health)
+    assert "ok" in payload and rc in (0, 1)  # 앱 판정이 실제로 이 파일로 결과를 냈는지
+    if wiring_service_setup:  # 앱이 시험에서 정상 상태를 만들 수 있으면(기본)
+        assert (rc, payload["ok"]) == (0, True)
 {%- endif %}

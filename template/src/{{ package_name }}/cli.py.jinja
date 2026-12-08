@@ -67,7 +67,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Any], int]] = {
 
 
 def _main(args: argparse.Namespace) -> int:
-    """본 동작(e4cli.run 이 로그{% if has_config %}·설정 찾기{% endif %}{% if has_service %}·헬스 확인{% endif %}를 마친 뒤 부름)."""
+    """본 동작(e4cli.run 이 로그{% if has_config %}·설정 찾기{% endif %}{% if has_service %}·헬스 확인{% endif %}까지 마친 뒤 부름)."""
     config = _wiring.load_config(args)
     if args.dry_run:
         plan = _wiring.dry_run_plan(args, config)

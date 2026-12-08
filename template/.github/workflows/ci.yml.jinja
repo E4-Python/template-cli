@@ -11,8 +11,21 @@ permissions:
   contents: read
 
 jobs:
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      map: {% raw %}${{ steps.pick.outputs.map }}{% endraw %}
+    steps:
+      - id: pick
+        uses: E4-Actions/workflows/actions/pick-runner@v1
+        with:
+          status_url: {% raw %}${{ vars.ARC_STATUS_URL }}{% endraw %}
+
   test:
-    runs-on: {% raw %}${{ vars.RUNNER_LIGHT || 'arc-linux-low' }}{% endraw %}
+    needs: runner
+    runs-on: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
     # --- 앱 고유: 제한 시간(실측 근거. 기본은 의존성 설치 포함 1분 안팎에 러너 대기·설치 지연 여유) ---
     timeout-minutes: 15
     # --- 앱 고유 끝 ---

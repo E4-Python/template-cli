@@ -87,3 +87,13 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
   다시 읽는 대신 거기서 할 수 있다. `set_defaults` 로 바꾸던 헬스 기본값은 `HEALTH_FILE_DEFAULT`·`HEALTH_MAX_AGE_DEFAULT` 로,
   test_wiring 용 우회(전용 fixture, 필수 인자를 `nargs="*"` 로 푼 것)는 `wiring_*` fixture 로 옮긴다.
 
+## 릴리스·CI 공통 운영
+
+- **판 계산**: 저장소에 판을 적지 않고(`hatch-vcs`) git 태그 `vX.Y.Z` 와 Conventional Commits 로 CI 가 계산한다. 태그를 손으로 push 하지 않는다.
+- **개발판·정식판**: `main` push 마다 개발판(`X.Y.Z.devN-g<sha>`, 최근 5개 보관, `prune.yml` 로 정리)이 나가고, 정식판은 `release.yml` 수동 실행(`dry_run=true` 확인 → `dry_run=false`)으로 낸다.
+- **공개 배포 승격**: 정식판 wheel 과 `install.sh`·`install-iex.ps1`{% if has_config %}·`config.example.yaml`{% endif %}·`dist/README.md` 는 `{{ dist_repo }}` 의 `staging` 에 쓴 뒤 Linux·Windows 설치 스모크를 통과하면 `main` 으로 승격된다. 정식판이 나오면 Release 노트에 지난 판 대비 주요 변경(호환 깨짐 먼저)과 그 밖의 변경을 요약해 소스·배포 양쪽에 반영한다(설치 안내 반복·비공개 내부 정보 금지).
+{%- if has_docker %}
+- **컨테이너 이미지**: `release.yml` 이 GHCR 에 정식 `vX.Y.Z`·`sha-<7자리>`, 개발판 `<X.Y.Z.devN-g<sha>>`·`edge` 태그로 올린다(`latest` 없음). 올리기 전 `scripts/ci_verify_image.sh` 가 비루트 UID·`.py`/심볼 제거·`--target test` 등을 검증한다.
+{%- endif %}
+- **러너·의존성**: `ci.yml`·`release.yml` 앞단의 `runner` job 이 `ARC_STATUS_URL` 에서 역할별 러너 라벨을 받는다(실패 시 GitHub 기본 러너). `release.yml` 의 wheel·이미지 빌드는 공개 배포 저장소 wheel 만 써서 읽기 토큰이 필요 없고, PR CI 의 `uv sync` 만 비공개 git 의존 토큰을 쓴다.
+

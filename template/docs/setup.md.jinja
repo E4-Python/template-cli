@@ -1,0 +1,41 @@
+# 새 저장소 준비
+
+template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음, 답·의존 목록을 바꾸면 `copier update` 가 갱신).
+
+## 체크리스트
+
+생성 직후 한 번 한다.
+
+1. `git init -b main` 후 첫 커밋, GitHub 에 비공개 저장소를 만들어 push(이후로는 작업 브랜치 → PR).
+2. `git config core.hooksPath .githooks`.
+3. `uv lock` 으로 `uv.lock` 을 만들어 커밋한다(비공개 git 의존을 받으므로 `gh auth setup-git` 등 GitHub 자격 증명이 필요).
+4. 저장소 secret:
+{%- for d in dist_deps %}
+   - `{{ d.repo.split('/')[1] | upper | replace('-', '_') | replace('.', '_') }}_TOKEN`: `{{ d.repo }}` 읽기 토큰(CI 의 `uv sync`)
+{%- endfor %}
+   - `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY`: 배포 저장소 쓰기용 조직 GitHub App(E4-Actions `python-wheels` 의 "공개 배포" 참고)
+5. 공개 배포 저장소 `{{ dist_repo }}` 를 만들고(E4-Actions `scripts/create_dist_repo.py`) GitHub App 설치 대상에 추가한다.
+   README 원본은 이 저장소의 `dist/README.md`.
+6. 앱 소유 파일(`README.md`, `src/{{ package_name }}/cli.py`{% if has_config %}·`config.py`·`config.example.yaml`{% endif %}, `tests/test_cli.py`)에 앱 옵션·본 동작을 쓴다.
+   e4cli 배선은 `src/{{ package_name }}/_wiring.py`·`tests/test_wiring.py` 가 답으로 관리하니 고치지 않는다.
+   다른 템플릿 파일은 `# --- 앱 고유` 구간만 고치고, 그 밖을 고쳐야 하면 template-cli 에 먼저 반영한다.
+7. 첫 정식판은 `release.yml` 수동 실행(`dry_run` 으로 먼저 확인).
+
+## 템플릿 갱신
+
+`uvx copier update`(template-cli 태그 기준)로 받는다. 기능을 켜거나 끄려면 `uvx copier update -d has_config=true` 처럼 답을 바꾼다.
+`_wiring.py` 가 다시 만들어져 `--config`·`init`·service 같은 공통 부분이 붙고, 앱 소유 파일은 그대로라 새 기능을 쓰는 앱 코드
+는 직접 더한다. 충돌은 `# --- 앱 고유` 구간 밖에서 생기지 않게 유지한다.
+
+답을 바꿨을 때 앱 소유 파일에서 직접 할 일:
+
+- `has_config` 를 켜면: `config.py`·`config.example.yaml` 이 새로 생긴다(없던 파일이라). 설정 항목을 채운다.
+- `has_service` 를 켜면: `cli.py` 의 본 동작에서 `_wiring.run_periodic(args, tick, config.interval_seconds)` 를 부르고,
+  `config.py`·`config.example.yaml` 에 반복 주기 항목(`interval_seconds`)을 더한다. 안 하면 본 동작이 한 번 돌고 끝나
+  `tests/test_wiring.py` 의 서비스 반복 시험이 실패한다. 상태 판정을 바꾸려면 `cli.py` 나 `config.py` 에
+  `health_status(상태 파일, 허용 초) -> (정상 여부, 출력 dict)` 를 두고, `tick` 이 dict 를 돌려주면 상태 파일에 함께 쓰인다.
+- `subcommands` 를 update 로 바꾸면: 파서·하위 명령 등록은 `_wiring.py` 가 바뀌지만 앱 소유 `cli.py` 는 그대로라,
+  새 명령의 동작 함수를 직접 만들어 `HANDLERS` 에 더하고 뺀 명령은 지운다(없으면 그 명령이 KeyError 로 끝남).
+- 시험 환경: 본 동작이 설정 없이 돌려면 필요한 환경변수를 `tests/conftest.py` 앱 고유 구간의 `_TEST_ENV` 에 둔다
+  (모든 시험 전에 설정됨, 예 `{"RTSP_BASE_URL": "rtsp://192.0.2.1/cam"}`). test_wiring 의 서비스 반복 시험도 이걸 쓴다.
+

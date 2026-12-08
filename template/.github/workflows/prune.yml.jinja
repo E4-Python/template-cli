@@ -1,0 +1,32 @@
+# 개발판 프리릴리스·태그{% if has_docker %}·GHCR 이미지 판{% endif %}을 수동으로 정리한다(기본 dry_run: 지울 목록만 출력). 자동 정리는 release.yml 이 main push 마다 한다.
+name: prune
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: 남길 최근 개발판 수
+        type: number
+        default: 5
+      dry_run:
+        description: true 면 지울 목록만 출력
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  prune:
+    uses: E4-Actions/workflows/.github/workflows/prune-dev.yml@v1
+    # Release·git 태그 삭제(contents), 이미지 판 삭제(packages). 이미지가 없어도 재사용 워크플로가 둘 다 요구한다
+    permissions:
+      contents: write
+      packages: write
+    with:
+      keep: {% raw %}${{ fromJSON(inputs.keep) }}{% endraw %}
+      dry_run: {% raw %}${{ inputs.dry_run }}{% endraw %}
+{%- if has_docker %}
+      image: ghcr.io/{{ dist_repo.split('/')[0] | lower }}/{{ app_name }}
+      owner_type: orgs
+{%- endif %}

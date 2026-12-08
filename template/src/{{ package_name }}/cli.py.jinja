@@ -1,0 +1,93 @@
+"""{{ app_name }} 명령줄 인터페이스.
+
+공통 틀(-v·로그·dry-run{% if has_config %}·설정 찾기·init{% endif %}{% if has_service %}·service/background·헬스{% endif %})은 `_wiring` 이 copier 답으로 붙인다.
+이 파일은 앱 옵션과 {% if app_commands %}하위 명령별 {% endif %}본 동작만 둔다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+{%- if app_commands %}
+from collections.abc import Callable
+{%- endif %}
+from typing import Any
+
+from {{ package_name }} import _wiring
+
+logger = logging.getLogger("{{ package_name }}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """공통 옵션(_wiring) 위에 앱 옵션을 더한 파서."""
+{%- if app_commands %}
+    parser = _wiring.build_parser(
+        command_help={
+{%- for c in app_commands %}
+            "{{ c }}": "{{ c }} 동작",
+{%- endfor %}
+        }
+    )
+    # 하위 명령별 앱 옵션은 _wiring.command_parser(parser, "<명령>") 에 더한다
+{%- else %}
+    parser = _wiring.build_parser()
+{%- endif %}
+    return parser
+{%- if has_service %}
+
+
+def _tick(config: Any) -> dict[str, Any] | None:
+    """주기 작업 한 번. 돌려준 dict 는 상태 파일에 함께 쓰임(None 이면 status=running 만)."""
+    logger.debug("주기 작업: %s", config.name)
+    return None
+{%- endif %}
+{%- if app_commands %}
+{%- for c in app_commands %}
+
+
+def _run_{{ c | replace('-', '_') }}(args: argparse.Namespace, config: Any) -> int:
+    """`{{ app_name }} {{ c }}` 본 동작."""
+{%- if has_service and c == service_command %}
+    return _wiring.run_periodic(args, lambda: _tick(config), config.interval_seconds)
+{%- else %}
+    print(json.dumps({"ok": True, "command": args.command}, ensure_ascii=False))
+    return 0
+{%- endif %}
+{%- endfor %}
+
+
+HANDLERS: dict[str, Callable[[argparse.Namespace, Any], int]] = {
+{%- for c in app_commands %}
+    "{{ c }}": _run_{{ c | replace('-', '_') }},
+{%- endfor %}
+}
+{%- endif %}
+
+
+def _main(args: argparse.Namespace) -> int:
+    """본 동작(e4cli.run 이 로그{% if has_config %}·설정 찾기{% endif %}{% if has_service %}·헬스 확인{% endif %}를 마친 뒤 부름)."""
+    config = _wiring.load_config(args)
+    if args.dry_run:
+        plan = _wiring.dry_run_plan(args, config)
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 0
+{%- if app_commands %}
+    return HANDLERS[args.command](args, config)
+{%- elif has_service %}
+    return _wiring.run_periodic(args, lambda: _tick(config), config.interval_seconds)
+{%- else %}
+    result: dict[str, Any] = {"ok": True}
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+{%- endif %}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 진입점{% if has_service %}(service 부트스트랩 `from {{ package_name }}.cli import main` 이 부름){% endif %}."""
+    return _wiring.run(_main, build_parser(), argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

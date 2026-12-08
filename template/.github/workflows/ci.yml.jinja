@@ -1,0 +1,44 @@
+# main push·PR 마다 린트(ruff)·테스트(pytest)·wheel 빌드 확인. 올리는 일은 release.yml 이 맡는다.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 소스 읽기만 필요
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: {% raw %}${{ vars.RUNNER_LIGHT || 'arc-linux-low' }}{% endraw %}
+    # --- 앱 고유: 제한 시간(실측 근거. 기본은 의존성 설치 포함 1분 안팎에 러너 대기·설치 지연 여유) ---
+    timeout-minutes: 15
+    # --- 앱 고유 끝 ---
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        # release.yml 의 uv_version 과 같은 값으로 맞춘다(release_check 가 일치를 본다)
+        with:
+          enable-cache: true
+          version: '0.13.13'
+      # 의존 dist wheel 목록({{ dist_deps | map(attribute='name') | join('·') }})은 비공개 git 의존: 저장소마다 읽기 토큰을
+      # 이 단계의 git 설정(환경 변수)으로만 넘긴다(secret 이름은 <소스 저장소 이름 대문자>_TOKEN)
+      - run: uv sync --frozen
+        env:
+          GIT_CONFIG_COUNT: {{ dist_deps | length }}
+{%- for d in dist_deps %}
+{%- set repo_name = d.repo.split('/')[1] %}
+          GIT_CONFIG_KEY_{{ loop.index0 }}: url.https://x-access-token:{% raw %}${{{% endraw %} secrets.{{ repo_name | upper | replace('-', '_') | replace('.', '_') }}_TOKEN {% raw %}}}{% endraw %}@github.com/{{ d.repo }}.insteadOf
+          GIT_CONFIG_VALUE_{{ loop.index0 }}: https://github.com/{{ d.repo }}
+{%- endfor %}
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      # --- 앱 고유: pytest 마커(오래 걸리거나 외부 자원이 필요한 시험 제외) ---
+      - run: uv run pytest -q -p no:cacheprovider
+      # --- 앱 고유 끝 ---
+      # 판은 태그에서 계산하므로 얕은 clone 에서는 임의 판을 강제해 빌드만 확인
+      - run: uv build --wheel -o dist
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION: 0.0.0.dev0

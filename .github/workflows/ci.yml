@@ -1,0 +1,54 @@
+# 질문 조합 4개(minimal·config·service·docker)를 생성해 생성물의 ruff·pytest·셸 문법·워크플로 YAML 을 검사한다.
+# 공개 저장소: secret·토큰을 쓰지 않고 GitHub 호스트 러너에서 돈다. e4cli 는 공개 cli-base-dist Release wheel(SHA256SUMS 대조).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # edited: PR 제목 고침도 다시 검사
+    types: [opened, edited, reopened, synchronize]
+
+# 소스 읽기만 필요
+permissions:
+  contents: read
+
+jobs:
+  generated:
+    name: generated (${{ matrix.combo }})
+    runs-on: ubuntu-latest
+    # 실측 조합당 1분 안팎(Python 3.15 받기·생성물 시험 포함). 내려받기 지연 여유
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        combo: [minimal, config, service, docker, sub, update, update-sub]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: '0.13.13'
+          # 잠금 파일이 없는 템플릿 저장소라 캐시 키를 못 만듦(생성물은 매번 새로 받음)
+          enable-cache: false
+      - name: 생성물 검사
+        env:
+          COMBO: ${{ matrix.combo }}
+        run: scripts/check_generated.sh "$COMBO"
+
+  pr-title:
+    # squash 커밋 제목 = PR 제목: Conventional Commits 형식 확인
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: PR 제목 검사
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._-]+\))?!?: .+'
+          if printf '%s' "$TITLE" | grep -Eq "$pattern"; then
+            echo "PR 제목 형식 확인: $TITLE"
+          else
+            echo "PR 제목이 Conventional Commits 형식이 아님: $TITLE" >&2
+            exit 1
+          fi

@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# python-wheels 재사용 워크플로의 post_install 훅(시험 잡 마지막): 사용자 설치 경로 시험.
+# 판을 채운 설치 스크립트 + 두 OS wheel({{ app_name }}·의존 dist wheel 목록 전부) 한 폴더로 설치 스크립트를 두 번(설치·갱신) 돌리고,
+# 이어서 공개 배포 저장소 배치(<기준>/{{ app_name }}/<판>/…·<기준>/<의존 wheel 이름>/<태그>/…, 폴더마다 SHA256SUMS)를 만들어
+# 로컬 HTTP 서버로 서빙하고 HTTP 받기 경로를 시험한다(Linux: cat install.sh | bash·sh,
+# Windows: README 한 줄 명령 irm | iex(BOM 을 뗀 main 사본 install-iex.ps1)와 판 고정 iwr → -File 꼴).
+# 서버는 GitHub raw 처럼 .ps1·.sh 를 text/plain; charset=utf-8 로 내보냄(PS 5.1 irm 이 UTF-8 로 푸는 조건).
+# 실패 시험: 해시가 틀린 배치로 설치 실패(-File·iex 둘 다), Windows 받기 실패 때 옛 스크립트가 실행되지 않음.
+# 마지막으로 설치된 도구의 dry-run 과 판(RELEASE_TAG 와 같은지)을 확인한다.
+# 환경 변수: RELEASE_TAG(개발판 X.Y.Z.devN-g<sha> 또는 vX.Y.Z), ALL_WHEELS_DIR(두 OS {{ app_name }} wheel),
+#            RUNNER_OS, RUNNER_TEMP. 의존 wheel 은 공개 배포 저장소에서 받으므로 토큰이 필요 없음
+# 아래 PowerShell 명령은 셸이 아닌 PowerShell 이 변수를 푸는 문자열이라 작은따옴표로 둠
+# shellcheck disable=SC2016
+set -eu
+
+release=release
+mkdir -p "$release"
+cp "$ALL_WHEELS_DIR"/*.whl "$release"/
+python scripts/fetch_dist_wheels.py --platform linux --out "$release"
+python scripts/fetch_dist_wheels.py --platform windows --out "$release"
+python scripts/fill_install_tags.py --out "$release" --tag "$RELEASE_TAG"
+ls "$release"
+# 의존 dist wheel 목록: 한 줄에 `<wheel 이름> <태그>`
+# (Windows Python 은 줄 끝을 CRLF 로 써서 $(...) 가 중간 줄의 \r 을 남기므로 지움)
+deps=$(python scripts/fetch_dist_wheels.py --print-deps |
+  python -c 'import json,sys; print("\n".join(d["wheel"] + " " + d["tag"] for d in json.load(sys.stdin)))' |
+  tr -d '\r')
+# 배치 $1(good·bad)의 기준 주소를 환경 변수로({{ app_name | upper | replace('-', '_') }}_DIST_URL·<의존 wheel 이름 대문자>_DIST_URL)
+export_dist_urls() {
+  export {{ app_name | upper | replace('-', '_') }}_DIST_URL="$base/$1/{{ app_name }}"
+  while read -r wheel _tag; do
+    export "$(printf '%s' "$wheel" | tr '[:lower:]' '[:upper:]')_DIST_URL=$base/$1/$wheel"
+  done <<<"$deps"
+}
+unset_dist_urls() {
+  unset {{ app_name | upper | replace('-', '_') }}_DIST_URL
+  while read -r wheel _tag; do
+    unset "$(printf '%s' "$wheel" | tr '[:lower:]' '[:upper:]')_DIST_URL"
+  done <<<"$deps"
+}
+
+if [ "$RUNNER_OS" = Windows ]; then
+  # 관리형 정식 3.15 를 스크립트가 직접 받으므로 UV_PYTHON_DOWNLOADS 를 막지 않는다
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$release/install.ps1"
+  # 다시 실행(갱신 경로)
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$release/install.ps1"
+else
+  sh "$release/install.sh"
+  sh "$release/install.sh"
+fi
+
+# ---- HTTP 받기 경로 시험 ----
+www=www
+rm -rf "$www"
+for kind in good bad; do
+  rec="$www/$kind/{{ app_name }}/$RELEASE_TAG"
+  mkdir -p "$rec"
+  cp "$release"/{{ app_name | replace('-', '_') }}-*.whl "$rec"/
+  (cd "$rec" && sha256sum ./*.whl | sed 's#\./##' >SHA256SUMS)
+  while read -r wheel tag; do
+    dep="$www/$kind/$wheel/$tag"
+    mkdir -p "$dep"
+    cp "$release/$wheel"-*.whl "$dep"/
+    (cd "$dep" && sha256sum ./*.whl | sed 's#\./##' >SHA256SUMS)
+  done <<<"$deps"
+done
+# bad 배치: {{ app_name }} SHA256SUMS 의 해시 첫 글자를 바꿔 틀리게 둠
+sed -i 's/^0/1/; t; s/^./0/' "$www/bad/{{ app_name }}/$RELEASE_TAG/SHA256SUMS"
+mkdir -p "$www/good/install/iex"
+cp "$release/install.sh" "$release/install.ps1" "$www/good/install/"
+# 배포 저장소 main 에 올라가는 것과 같은 바이트(BOM 없음)를 같은 이름으로
+cp "$release/install-iex.ps1" "$www/good/install/iex/install.ps1"
+
+port=$(python -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' | tr -d '\r')
+server_log="$PWD/dist-server.log"
+python -u -c '
+import functools, http.server, sys
+class Handler(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {".ps1": "text/plain; charset=utf-8", ".sh": "text/plain; charset=utf-8"}
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), functools.partial(Handler, directory=sys.argv[2])).serve_forever()
+' "$port" "$www" >"$server_log" 2>&1 &
+server_pid=$!
+trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+ready=0
+for _ in $(seq 1 30); do
+  if python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$port/good/install/install.sh', timeout=2)" 2>/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+[ "$ready" -eq 1 ] || { echo "http.server 응답 없음(포트 $port)" >&2; cat "$server_log" >&2; exit 1; }
+
+base="http://127.0.0.1:$port"
+# 마지막 줄 번호 뒤에 새로 생긴 서버 로그에 패턴이 있어야 HTTP 경로를 탄 것
+log_lines() { wc -l <"$server_log" | tr -d ' '; }
+expect_http() { # $1 이전 줄 수, $2 정규식
+  if ! tail -n +"$(($1 + 1))" "$server_log" | grep -Eq "$2"; then
+    echo "HTTP 경로를 타지 않음(서버 로그에 $2 없음)" >&2
+    cat "$server_log" >&2
+    exit 1
+  fi
+}
+good_re="GET /good/{{ app_name }}/$RELEASE_TAG/SHA256SUMS .* 200"
+
+if [ "$RUNNER_OS" = Windows ]; then
+  export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+  oneliner='iwr $env:CI_INSTALL_URL -OutFile $env:TEMP\{{ app_name }}-install.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-install.ps1 }'
+  # README 한 줄 설치. iex 뒤 부른 세션의 $Error 가 비어야 함(BOM 등으로 첫 줄이 명령으로 읽히면 남음)
+  # 콘솔 출력 코드 페이지도 iex 전 값으로 돌아와야 함(스크립트가 UTF-8 로 바꾼 것을 부른 창에 남기지 않음)
+  iexliner='$Error.Clear(); $cp = [Console]::OutputEncoding.CodePage; irm $env:CI_IEX_URL | iex; if ($Error.Count -ne 0) { [Console]::Error.WriteLine("iex 뒤 남은 오류 " + $Error.Count + " 개"); $Error | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }; if ([Console]::OutputEncoding.CodePage -ne $cp) { [Console]::Error.WriteLine("iex 뒤 출력 코드 페이지 " + [Console]::OutputEncoding.CodePage + " (전 " + $cp + ")"); exit 1 }'
+  # $1 = 출력. PowerShell 이 첫 줄 등을 명령으로 읽은 흔적이 없어야 함
+  expect_no_unknown_command() {
+    if grep -q 'is not recognized' <<<"$1"; then
+      echo "iex 출력에 'is not recognized' 있음(스크립트 일부가 명령으로 읽힘)" >&2
+      exit 1
+    fi
+  }
+  export_dist_urls good
+  export CI_INSTALL_URL="$base/good/install/install.ps1" CI_IEX_URL="$base/good/install/iex/install.ps1"
+  for ps in powershell pwsh; do
+    command -v "$ps" >/dev/null 2>&1 || { echo "$ps 없음: 건너뜀" >&2; continue; }
+    before=$(log_lines)
+    "$ps" -NoProfile -Command "$oneliner"
+    expect_http "$before" "$good_re"
+    before=$(log_lines)
+    if out=$("$ps" -NoProfile -Command "$iexliner" 2>&1); then rc=0; else rc=$?; fi
+    printf '%s\n' "$out"
+    [ "$rc" -eq 0 ] || { echo "$ps irm | iex 설치 실패(종료 코드 $rc)" >&2; exit 1; }
+    expect_no_unknown_command "$out"
+    expect_http "$before" "GET /good/install/iex/install.ps1 .* 200"
+    expect_http "$before" "$good_re"
+  done
+  # 실패 시험 1: 해시가 틀린 배치
+  export_dist_urls bad
+  if out=$(powershell -NoProfile -Command "$oneliner" 2>&1); then rc=0; else rc=$?; fi
+  printf '%s\n' "$out"
+  printf '%s' "$out" | grep -q 'sha256 불일치' || { echo "해시 불일치 실패가 나지 않음(종료 코드 $rc)" >&2; exit 1; }
+  [ "$rc" -ne 0 ] || { echo "해시 불일치인데 종료 코드 0" >&2; exit 1; }
+  # 실패 시험 1-2: 같은 배치를 irm | iex 로(예외로 끝나 종료 코드가 0 이 아니어야 함)
+  if out=$(powershell -NoProfile -Command "$iexliner" 2>&1); then rc=0; else rc=$?; fi
+  printf '%s\n' "$out"
+  printf '%s' "$out" | grep -q 'sha256 불일치' || { echo "iex: 해시 불일치 실패가 나지 않음(종료 코드 $rc)" >&2; exit 1; }
+  [ "$rc" -ne 0 ] || { echo "iex: 해시 불일치인데 종료 코드 0" >&2; exit 1; }
+  expect_no_unknown_command "$out"
+  # 실패 시험 2: 받기 실패면 미리 둔 옛 스크립트가 실행되지 않아야 함
+  powershell -NoProfile -Command '$m = Join-Path $env:TEMP "old-script-ran.txt"; Remove-Item -LiteralPath $m -ErrorAction SilentlyContinue; Set-Content -LiteralPath (Join-Path $env:TEMP "{{ app_name }}-install.ps1") -Value "New-Item -ItemType File -Path $m -Force | Out-Null"'
+  export CI_INSTALL_URL="$base/good/install/없는-주소.ps1"
+  powershell -NoProfile -Command "$oneliner" || true
+  powershell -NoProfile -Command 'if (Test-Path -LiteralPath (Join-Path $env:TEMP "old-script-ran.txt")) { [Console]::Error.WriteLine("받기 실패인데 옛 설치 스크립트가 실행됨"); exit 1 }'
+  unset MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+  exe="$(uv tool dir --bin | tr -d '\r')/{{ app_name }}.exe"
+else
+  export_dist_urls good
+  # 같은 폴더에 wheel 이 있어도 파이프 실행은 HTTP 로 받아야 함
+  for shell in bash sh; do
+    before=$(log_lines)
+    # shellcheck disable=SC2002
+    cat "$release/install.sh" | "$shell"
+    expect_http "$before" "$good_re"
+  done
+  # 실패 시험: 해시가 틀린 배치
+  export_dist_urls bad
+  # shellcheck disable=SC2002
+  if out=$(cat "$release/install.sh" | sh 2>&1); then
+    echo "해시가 틀린 wheel 인데 설치가 성공함" >&2
+    exit 1
+  fi
+  printf '%s\n' "$out"
+  printf '%s' "$out" | grep -q 'sha256 불일치' || { echo "해시 불일치 오류 문구 없음" >&2; exit 1; }
+  exe="$(uv tool dir --bin)/{{ app_name }}"
+fi
+unset_dist_urls
+unset CI_INSTALL_URL CI_IEX_URL
+"$exe" --help >/dev/null
+
+# --- 앱 고유: 설치본 스모크(설정 없이 도는 dry-run, 짧은 실제 실행 등) ---
+"$exe" {% if run_command %}{{ run_command }} {% endif %}--dry-run > /dev/null
+# --- 앱 고유 끝 ---
+
+# 설치된 판 = 태그의 판(정식 vX.Y.Z → X.Y.Z, 개발판 X.Y.Z.devN-g<sha> → X.Y.Z.devN)
+expect="${RELEASE_TAG#v}"
+expect="${expect%%-g*}"
+got=$(uv tool list | tr -d '\r' | sed -n 's/^{{ app_name }} v\([^ ]*\).*/\1/p')
+echo "설치된 {{ app_name }} 판 $got (기대 $expect)"
+[ "$got" = "$expect" ] || { echo "설치된 판 불일치: $got != $expect" >&2; exit 1; }

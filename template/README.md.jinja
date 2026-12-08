@@ -1,0 +1,73 @@
+{%- set env_prefix = app_name | upper | replace('-', '_') -%}
+# {{ app_name }}
+
+{{ description }}.
+
+e4cli(`E4-Python/cli-base`) 기반 CLI 프로그램이다. 저장소 골격은 `E4-Python/template-cli` 에서 생성했다(`.copier-answers.yml`).
+
+## 설치
+
+정식판은 공개 배포 저장소 [{{ dist_repo }}](https://github.com/{{ dist_repo }}) 의 설치 스크립트로 설치한다(로그인 불필요).
+
+```bash
+curl -fsSL https://github.com/{{ dist_repo }}/raw/main/install.sh | bash
+```
+
+```powershell
+irm https://github.com/{{ dist_repo }}/raw/main/install.ps1 | iex
+```
+
+## 사용
+
+```bash
+{{ app_name }} -v                 # 설치된 판
+{{ app_name }} --help
+{%- if has_config %}
+{{ app_name }} init               # 사용자 설정 폴더에 config.yaml 생성
+{{ run_line }} --dry-run          # 읽은 설정·출처 확인
+{{ app_name }} --config config.yaml
+{%- else %}
+{{ run_line }} --dry-run
+{{ app_name }}
+{%- endif %}
+{%- if has_service %}
+{{ app_name }} service install    # 상시 실행 등록(Linux systemd 사용자 유닛, Windows 작업 스케줄러)
+{{ app_name }} background start   # 임시 백그라운드 실행
+{{ run_line }} --health-check     # 상태 파일 갱신 시각 확인
+{%- endif %}
+```
+{%- if has_config %}
+
+설정 파일은 `--config` → 환경변수 `{{ env_prefix }}_CONFIG`·`CONFIG_FILE` → 사용자 설정 폴더(Linux `~/.config/{{ app_name }}/config.yaml`,
+Windows `%APPDATA%\{{ app_name }}\config.yaml`) 순서로 찾는다. 예시는 `src/{{ package_name }}/config.example.yaml`.
+{%- endif %}
+
+종료 코드: 0 성공, 1 실행 실패, 2 사용법·설정 오류, 130 중단(Ctrl+C).
+{%- if has_docker %}
+
+## 이미지
+
+```bash
+docker build --build-arg VERSION=0.0.0.dev0 -t {{ app_name }}:dev .
+docker build --target test -t {{ app_name }}:test .   # 컴파일 산출물(.so) 시험
+docker run --rm {{ app_name }}:dev {% if run_command %}{{ run_command }} {% endif %}--dry-run
+```
+
+개발판·정식판 이미지는 `release.yml` 이 GHCR(`ghcr.io/{{ dist_repo.split('/')[0] | lower }}/{{ app_name }}`)에 올린다.
+{%- endif %}
+
+## 개발
+
+```bash
+git config core.hooksPath .githooks   # clone 마다 한 번(main 직접 push 차단)
+uv sync
+uv run ruff check . && uv run ruff format --check . && uv run pytest
+```
+
+의존 dist wheel 은 `pyproject.toml` 의 `[tool.uv.sources]` 에서 비공개 git 태그로 받는다.
+배포 wheel 빌드와 설치 스크립트는 `release.yml` 이 공개 배포 저장소(`<소스 저장소>-dist`) 의 같은 태그 wheel 을 `SHA256SUMS` 대조 뒤 쓴다.
+
+## 새 저장소 준비·템플릿 갱신
+
+생성 직후 할 일과 저장소 secret 목록은 [`docs/setup.md`](docs/setup.md) 에 있다(template-cli 가 관리하는 문서라 의존 dist wheel 이나
+답을 바꿔 `copier update` 하면 함께 갱신된다).

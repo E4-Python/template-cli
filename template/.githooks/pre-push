@@ -1,0 +1,12 @@
+#!/bin/sh
+# main 직접 push 차단(무료 요금제 비공개 저장소는 브랜치 보호를 못 쓴다).
+# 활성화: git config core.hooksPath .githooks (clone 마다 한 번)
+# stdin 줄 형식: <local ref> <local sha> <remote ref> <remote sha>
+while read -r local_ref local_sha remote_ref remote_sha; do
+    if [ "$remote_ref" = "refs/heads/main" ]; then
+        echo "pre-push: main 직접 push(삭제 포함)는 막혀 있다." >&2
+        echo "main 은 PR→squash 로만 반영한다. 작업 브랜치에서 push 하고 PR 을 연다." >&2
+        exit 1
+    fi
+done
+exit 0

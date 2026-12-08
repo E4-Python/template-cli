@@ -1,0 +1,177 @@
+"""scripts/install.sh 의 HTTP 받기·SHA256SUMS 검사 시험(uv 설치 전에 끝나는 경로만).
+
+가짜 wheel 을 로컬 http.server 로 서빙하고 파이프 실행(`sh < install.sh`)으로 확인한다.
+설치본 시험(tests 만 복사)에서는 scripts 가 없어 건너뜀.
+"""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import http.server
+import os
+import platform
+import shutil
+import subprocess
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+INSTALL_SH = ROOT / "scripts" / "install.sh"
+pytestmark = pytest.mark.skipif(
+    not INSTALL_SH.is_file() or shutil.which("sh") is None or platform.system() != "Linux",
+    reason="scripts 폴더 없음(설치본 시험) 또는 Linux sh 없음",
+)
+
+LINUX_TAGS = "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64"
+APP_WHEEL = f"{{ app_name | replace('-', '_') }}-1.0.0-cp315-cp315-{LINUX_TAGS}.whl"
+WIN_WHEEL = "{{ app_name | replace('-', '_') }}-1.0.0-cp315-cp315-win_amd64.whl"
+APP_ENV = "{{ app_name | upper | replace('-', '_') }}_DIST_URL"
+# 의존 dist wheel(설치 스크립트 DIST_DEPS 순서): (배포 이름, wheel 이름)
+DEPS = [
+{%- for d in dist_deps %}
+    ("{{ d.name }}", "{{ d.name | replace('-', '_') }}"),
+{%- endfor %}
+]
+TAG = "v1.0.0"
+
+
+def _dep_wheel(wheel: str) -> str:
+    return f"{wheel}-1.0.0-cp315-cp315-{LINUX_TAGS}.whl"
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        pass
+
+
+@pytest.fixture
+def server(tmp_path: Path) -> Iterator[tuple[Path, str]]:
+    handler = functools.partial(_QuietHandler, directory=str(tmp_path))
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield tmp_path, f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _publish(root: Path, kind: str, tag: str, files: dict[str, bytes], sums: str | None) -> None:
+    folder = root / kind / tag
+    folder.mkdir(parents=True)
+    for name, data in files.items():
+        (folder / name).write_bytes(data)
+    if sums is not None:
+        (folder / "SHA256SUMS").write_text(sums, encoding="utf-8")
+
+
+def _run(base: str) -> subprocess.CompletedProcess[str]:
+    """파이프 실행 결과(표준 출력·오류는 UTF-8 로 디코드)."""
+    script = INSTALL_SH.read_text(encoding="utf-8")
+    script = script.replace("__APP_TAG__", TAG)
+    env = {**os.environ, APP_ENV: f"{base}/app"}
+    for name, wheel in DEPS:
+        script = script.replace(f"__TAG_{name}__", TAG)
+        env[f"{wheel.upper()}_DIST_URL"] = f"{base}/{wheel}"
+    done = subprocess.run(
+        ["sh"],
+        input=script.encode(),
+        capture_output=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
+    return subprocess.CompletedProcess(
+        done.args,
+        done.returncode,
+        done.stdout.decode("utf-8", "replace"),
+        done.stderr.decode("utf-8", "replace"),
+    )
+
+
+def test_hash_mismatch_fails_and_stops_before_install(server: tuple[Path, str]) -> None:
+    root, base = server
+    data = b"app"
+    _publish(
+        root,
+        "app",
+        TAG,
+        {APP_WHEEL: data, WIN_WHEEL: b"win"},
+        f"{_sha(b'other')}  {APP_WHEEL}\n{_sha(b'win')} *{WIN_WHEEL}\n",
+    )
+    result = _run(base)
+    assert result.returncode == 1
+    assert "sha256 불일치" in result.stderr
+    assert "설치 대상" not in result.stderr
+
+
+def test_picks_current_os_line_with_star_prefix_then_checks_each_dep(
+    server: tuple[Path, str],
+) -> None:
+    root, base = server
+    rec = b"app"
+    _publish(
+        root,
+        "app",
+        TAG,
+        {APP_WHEEL: rec, WIN_WHEEL: b"win"},
+        f"{_sha(b'win')}  {WIN_WHEEL}\n{_sha(rec)} *{APP_WHEEL}\n",
+    )
+    # 마지막 의존만 해시를 틀리게: 앞의 것은 모두 확인되고 마지막에서 멈춤
+    *good, (_, bad_wheel) = DEPS
+    for _, wheel in good:
+        name = _dep_wheel(wheel)
+        _publish(root, wheel, TAG, {name: b"ok"}, f"{_sha(b'ok')}  {name}\n")
+    bad = _dep_wheel(bad_wheel)
+    _publish(root, bad_wheel, TAG, {bad: b"x"}, f"{_sha(b'bad')}  {bad}\n")
+    result = _run(base)
+    assert f"sha256 확인: {APP_WHEEL}" in result.stderr
+    for _, wheel in good:
+        assert f"sha256 확인: {_dep_wheel(wheel)}" in result.stderr
+    assert "sha256 불일치" in result.stderr and bad in result.stderr
+    assert result.returncode == 1
+
+
+@pytest.mark.parametrize(
+    ("sums", "message"),
+    [
+        ("", "줄 0 개"),
+        (
+            f"{_sha(b'a')}  {APP_WHEEL}\n{_sha(b'a')}  x/{APP_WHEEL}\n{_sha(b'a')}  {APP_WHEEL}\n",
+            "줄 2 개",
+        ),
+        (f"{'z' * 64}  {APP_WHEEL}\n", "16진수 아님"),
+        (f"{'a' * 10}  {APP_WHEEL}\n", "해시 길이"),
+    ],
+)
+def test_bad_sums_file_fails(server: tuple[Path, str], sums: str, message: str) -> None:
+    root, base = server
+    _publish(root, "app", TAG, {APP_WHEEL: b"a"}, sums)
+    result = _run(base)
+    assert result.returncode == 1
+    assert message in result.stderr
+
+
+def test_missing_sums_fails(server: tuple[Path, str]) -> None:
+    root, base = server
+    _publish(root, "app", TAG, {APP_WHEEL: b"a"}, None)
+    result = _run(base)
+    assert result.returncode == 1
+    assert "SHA256SUMS 받기 실패" in result.stderr
+
+
+def test_crlf_sums_file_is_accepted(server: tuple[Path, str]) -> None:
+    root, base = server
+    rec = b"app"
+    _publish(root, "app", TAG, {APP_WHEEL: rec}, f"{_sha(rec)}  {APP_WHEEL}\r\n")
+    result = _run(base)
+    assert f"sha256 확인: {APP_WHEEL}" in result.stderr

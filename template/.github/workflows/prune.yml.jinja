@@ -24,6 +24,7 @@ jobs:
       contents: write
       packages: write
     with:
+      runner: {% raw %}${{ vars.RUNNER_LIGHT || 'ubuntu-latest' }}{% endraw %}
       keep: {% raw %}${{ fromJSON(inputs.keep) }}{% endraw %}
       dry_run: {% raw %}${{ inputs.dry_run }}{% endraw %}
 {%- if has_docker %}

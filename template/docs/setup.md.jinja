@@ -17,6 +17,9 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
 5. 저장소 변수 `ARC_STATUS_URL`(조직 러너 상태 주소): `ci.yml`·`release.yml` 맨 앞
    `runner` job(`E4-Actions/workflows/actions/pick-runner@v1`)이 역할(linux·linux-large·windows)→러너 라벨 map 을 만들어
    나머지 job 의 `runs-on`·`runner_*` 입력에 준다. 없거나 응답이 실패하면 GitHub 기본 러너를 쓴다.
+   저장소 변수 `RUNNER_LIGHT`(값 `arc-linux-low`)는 앞단 `runner`·`version` job 과 `pr-title`·`prune` 호출이 쓸 러너 라벨이다.
+   없으면 `ubuntu-latest`(GitHub 호스트 러너)를 쓴다. 호스트 러너 한도가 바닥났거나 ARC 가 멈췄으면 설정·삭제로 바꾼다
+   (ARC 가 멈춘 채 변수가 있으면 앞단 job 이 오래 queued 로 머문다: 변수 삭제 → 대기 중 실행 취소 → 다시 실행).
 6. 공개 배포 저장소 `{{ dist_repo }}` 를 만들고(E4-Actions `scripts/create_dist_repo.py`) GitHub App 설치 대상에 추가한다.
    README 원본은 이 저장소의 `dist/README.md`.
 7. 앱 소유 파일(`README.md`, `src/{{ package_name }}/cli.py`{% if has_config %}·`config.py`·`config.example.yaml`{% endif %}, `tests/test_cli.py`)에 앱 옵션·본 동작을 쓴다.

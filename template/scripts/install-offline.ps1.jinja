@@ -7,7 +7,9 @@
 # - 판 비교(설치된 {{ app_name }} -v ↔ 묶음 install.ps1 의 판): 미설치·묶음이 새 판이면 설치, 같으면 건너뜀, 묶음이 옛 판이면 거부
 #   (-Force 면 같은 판 재설치·옛 판 되돌림). 판을 읽지 못하면 경고 뒤 설치
 # UTF-8 BOM: PS 5.1 -File 은 BOM 없는 UTF-8 을 CP949 로 읽어 한글 주석이 깨지므로 BOM 필수
-# 종료 코드: 0 성공·이미 설치됨, 1 실패
+# - VC++ 런타임: 묶음에 vcredist\vc_redist.x64.exe 가 있을 때만 System32 의 msvcp140·vcruntime140·vcruntime140_1 DLL 을 확인하고,
+#   없으면 설치(관리자면 바로, 대화형이면 UAC, 그 밖은 관리자 설치 안내 뒤 종료 3). 옛 14.x 의 DLL 판 비교는 안 함
+# 종료 코드: 0 성공·이미 설치됨, 1 실패, 3 VC++ 런타임 필요(관리자 설치 안내)
 param([switch]$Force)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -53,6 +55,48 @@ $installScript = Join-Path $D 'install.ps1'
 $bundleUv = Join-Path $D 'uv\uv.exe'
 if (-not (Test-Path -LiteralPath $installScript)) { Fail "install.ps1 없음: 이 묶음은 Windows 용이 아닐 수 있음($D)" }
 if (-not (Test-Path -LiteralPath $bundleUv)) { Fail "묶음 uv 없음: $bundleUv" }
+
+# 1-2) VC++ 런타임(묶음에 vc_redist 가 있을 때만): SHA256SUMS 대조를 마친 파일만 실행
+$vcRedist = Join-Path $D 'vcredist\vc_redist.x64.exe'
+function Test-VcRuntime {
+    $sys = Join-Path $env:SystemRoot 'System32'
+    foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+        if (-not (Test-Path -LiteralPath (Join-Path $sys $dll))) { return $false }
+    }
+    return $true
+}
+if (Test-Path -LiteralPath $vcRedist) {
+    $regKey = 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64'
+    $regInstalled = (Get-ItemProperty -LiteralPath $regKey -ErrorAction SilentlyContinue).Installed
+    if (Test-VcRuntime) {
+        Note "VC++ 런타임 확인: 있음(레지스트리 Installed=$regInstalled)"
+    } else {
+        Note "VC++ 런타임 없음(레지스트리 Installed=$regInstalled): 묶음의 vc_redist 설치 시도"
+        $vcArgs = @('/install', '/quiet', '/norestart')
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $code = $null
+        try {
+            if ($isAdmin) {
+                $proc = Start-Process -FilePath $vcRedist -ArgumentList $vcArgs -Wait -PassThru
+                $code = $proc.ExitCode
+            } elseif ([Environment]::UserInteractive) {
+                $proc = Start-Process -FilePath $vcRedist -ArgumentList $vcArgs -Verb RunAs -Wait -PassThru
+                $code = $proc.ExitCode
+            }
+        } catch {
+            Note "VC++ 런타임 설치 시작 실패: $($_.Exception.Message)"
+        }
+        if ($code -in 0, 1638, 3010) {
+            if ($code -eq 3010) { Note 'VC++ 런타임 설치 완료: 재부팅 권고(3010)' }
+        }
+        if (-not (Test-VcRuntime)) {
+            Note "VC++ 런타임이 필요함(종료 코드: $code). 관리자 PowerShell 에서 실행한 뒤 다시 설치:"
+            Note "  & '$vcRedist' /install /quiet /norestart"
+            exit 3
+        }
+        Note 'VC++ 런타임 설치 확인 완료'
+    }
+}
 
 # 2) uv: PATH 에도 대상 위치에도 없을 때만 복사(PATH 를 바꾸기 전에 판정)
 $existing = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1

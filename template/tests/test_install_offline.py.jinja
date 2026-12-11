@@ -281,3 +281,16 @@ def test_ps1_wrapper_has_bom_and_same_env_names() -> None:
     assert "*> $null" not in text and "& $target" not in text.replace("& $Exe", "")
     for call in ("& $bundleUv", "& $exe", "& $target"):
         assert call not in text.replace("& $Exe @Arguments", ""), call
+
+
+def test_ps1_wrapper_vc_runtime_section_is_gated_and_ordered() -> None:
+    """VC++ 런타임 확인: vcredist 유무에 묶임, SHA256SUMS 대조 뒤·판 비교 앞, 종료 3 안내."""
+    text = WRAPPER_PS1.read_bytes().decode("utf-8-sig")
+    gate = text.index("Test-Path -LiteralPath $vcRedist")
+    assert text.index("묶음 파일 대조 완료") < gate < text.index("# 3) 판 비교")
+    assert "vcredist\\vc_redist.x64.exe" in text
+    assert "-PassThru" in text and "-Verb RunAs" in text and "UserInteractive" in text
+    for dll in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+        assert dll in text
+    assert "1638" in text and "3010" in text
+    assert "/install /quiet /norestart" in text and "exit 3" in text

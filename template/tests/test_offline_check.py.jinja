@@ -1,0 +1,179 @@
+"""scripts/offline_check.py 순수 부분 시험: 미러·overlay·SHA256SUMS·태그 고르기·보고서 판정.
+
+docker·방화벽을 쓰는 실제 실행은 앱 저장소의 offline-check 워크플로가 맡는다.
+설치본 시험(tests 만 복사)에서는 scripts 가 없어 건너뜀.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import os
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+pytestmark = pytest.mark.skipif(
+    not (SCRIPTS / "offline_check.py").is_file(),
+    reason="scripts 폴더 없음(설치본 시험)",
+)
+
+TAG = "v1.2.3"
+APP = "{{ app_name }}"
+
+
+@pytest.fixture(scope="module")
+def oc() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("offline_check_mod", SCRIPTS / "offline_check.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _release(tmp_path: Path, files: dict[str, bytes], bad: str = "") -> Path:
+    """file:// 로 읽을 가짜 dist Release 폴더(`<루트>/<태그>/`)를 만들어 루트 반환."""
+    root = tmp_path / "release"
+    tag_dir = root / TAG
+    tag_dir.mkdir(parents=True)
+    lines = []
+    for name, data in files.items():
+        (tag_dir / name).write_bytes(data if name != bad else b"CHANGED")
+        lines.append(f"{_sha(data)}  {name}\n")
+    (tag_dir / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+    return root
+
+
+def test_tag_from_location(oc: ModuleType) -> None:
+    url = "https://github.com/E4-Python/x-dist/releases/tag/v0.6.1"
+    assert oc.tag_from_location(url) == "v0.6.1"
+    for bad in (
+        "https://github.com/E4-Python/x-dist/releases",
+        "/releases/tag/0.6.1.dev3-gabc1234",
+    ):
+        with pytest.raises(oc.CheckError):
+            oc.tag_from_location(bad)
+
+
+def test_parse_sums_accepts_star_and_skips_garbage(oc: ModuleType) -> None:
+    digest = "A" * 64
+    parsed = oc.parse_sums(f"{digest}  a.whl\n{digest} *b.sh\nnot a line\n")
+    assert parsed == {"a.whl": "a" * 64, "b.sh": "a" * 64}
+
+
+def test_build_mirror_copies_verified_files(oc: ModuleType, tmp_path: Path) -> None:
+    files = {"install.sh": b"#!/bin/sh\n", "app-1.0-py3-none-any.whl": b"WHEEL"}
+    root = _release(tmp_path, files)
+    tag_dir = oc.build_mirror(root.as_uri(), TAG, tmp_path / "mirror")
+    assert (tag_dir / "install.sh").read_bytes() == files["install.sh"]
+    assert (
+        oc.parse_sums((tag_dir / "SHA256SUMS").read_text(encoding="utf-8")).keys() == files.keys()
+    )
+
+
+def test_build_mirror_rejects_hash_mismatch(oc: ModuleType, tmp_path: Path) -> None:
+    root = _release(tmp_path, {"install.sh": b"x", "a.whl": b"y"}, bad="a.whl")
+    with pytest.raises(oc.CheckError, match="sha256 불일치: a.whl"):
+        oc.build_mirror(root.as_uri(), TAG, tmp_path / "mirror")
+
+
+def test_overlay_replaces_adds_and_rebuilds_sums(oc: ModuleType, tmp_path: Path) -> None:
+    root = _release(tmp_path, {"install-offline.sh": b"old", "a.whl": b"w"})
+    tag_dir = oc.build_mirror(root.as_uri(), TAG, tmp_path / "mirror")
+    new_sh = tmp_path / "new.sh"
+    new_sh.write_bytes(b"new")
+    new_ps1 = tmp_path / "new.ps1"
+    new_ps1.write_bytes(b"ps1")
+    changed = oc.apply_overlay(
+        tag_dir, {"install-offline.sh": new_sh, "install-offline.ps1": new_ps1}
+    )
+    assert changed == ["install-offline.ps1(추가)", "install-offline.sh(덮음)"]
+    sums = oc.parse_sums((tag_dir / "SHA256SUMS").read_text(encoding="utf-8"))
+    assert sums == {
+        "a.whl": _sha(b"w"),
+        "install-offline.ps1": _sha(b"ps1"),
+        "install-offline.sh": _sha(b"new"),
+    }
+    assert "SHA256SUMS" not in sums
+
+
+def test_strip_uv_from_path_removes_only_dirs_with_uv(oc: ModuleType, tmp_path: Path) -> None:
+    with_uv, without = tmp_path / "a", tmp_path / "b"
+    with_uv.mkdir()
+    without.mkdir()
+    (with_uv / "uv.exe").write_bytes(b"")
+    value = f"{with_uv}{os.pathsep}{without}"
+    assert oc.strip_uv_from_path(value, ("uv.exe",)) == str(without)
+
+
+def test_ps51_env_drops_psmodulepath_any_case(oc: ModuleType) -> None:
+    # pwsh 7 의 PSModulePath 를 물려받으면 PS 5.1 이 Get-FileHash 를 못 찾음(CI 실측)
+    env = oc.ps51_env({"PSModulePath": "x", "PSMODULEPATH": "y", "PATH": "p"})
+    assert env == {"PATH": "p"}
+
+
+GOOD = f"""BLOCK_WEB=ok
+BLOCK_UV=ok
+== first install
+설치 대상: {APP}
+설치 완료: {APP} --help 로 확인
+RC_FIRST=0
+UV_HASH_1=abc
+{APP} 1.2.3
+RC_VERSION=0
+== second install
+이미 설치됨: {APP} 1.2.3 (다시 설치하려면 --force)
+RC_SECOND=0
+UV_HASH_2=abc
+== force install
+설치 완료
+RC_FORCE=0
+PY_COUNT=1
+== extra check
+RC_EXTRA=0
+"""
+
+
+def test_good_report_passes(oc: ModuleType) -> None:
+    assert oc.verify_report(oc.parse_report(GOOD), want_extra=True) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expect"),
+    [
+        ("BLOCK_WEB=ok", "BLOCK_WEB=fail", "차단 확인 실패"),
+        ("RC_FIRST=0", "RC_FIRST=1", "첫 설치 종료 코드"),
+        ("설치 완료: ", "이미 설치됨: ", "'이미 설치됨'"),
+        ("UV_HASH_2=abc", "UV_HASH_2=def", "uv 해시가 바뀜"),
+        ("PY_COUNT=1", "PY_COUNT=2", "Python 3.15 설치가 '2'개"),
+        ("RC_EXTRA=0", "RC_EXTRA=1", "추가 확인"),
+        ("이미 설치됨: " + APP, "건너뜀: " + APP, "재실행 로그"),
+    ],
+)
+def test_bad_reports_are_named(oc: ModuleType, old: str, new: str, expect: str) -> None:
+    errors = oc.verify_report(oc.parse_report(GOOD.replace(old, new, 1)), want_extra=True)
+    assert any(expect in e for e in errors), errors
+
+
+def test_report_without_block_lines_fails(oc: ModuleType) -> None:
+    text = GOOD.replace("BLOCK_WEB=ok\n", "").replace("BLOCK_UV=ok\n", "")
+    assert any("BLOCK" in e for e in oc.verify_report(oc.parse_report(text), want_extra=False))
+
+
+def test_extra_not_required_when_unset(oc: ModuleType) -> None:
+    text = GOOD.replace("RC_EXTRA=0\n", "")
+    assert oc.verify_report(oc.parse_report(text), want_extra=False) == []
+
+
+def test_windows_script_has_bom_free_markers_and_firewall_group(oc: ModuleType) -> None:
+    for marker in ("BLOCK_WEB", "BLOCK_UV", "RC_FIRST", "RC_FORCE", "PY_COUNT", "UV_HASH_2"):
+        assert marker in oc.WINDOWS_SCRIPT, marker
+    assert oc.FIREWALL_GROUP == "e4-offline-check"

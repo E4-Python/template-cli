@@ -1,0 +1,641 @@
+{%- set env_prefix = app_name | upper | replace('-', '_') -%}
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+# ruff: noqa: E501
+# (한글 문서·내장 셸 스크립트의 긴 줄 허용)
+"""오프라인 설치 확인(CI 용, 표준 라이브러리만 씀, Linux·Windows 공용).
+
+공개 dist Release 의 첨부로 로컬 미러를 만들고(--overlay 면 브랜치의 래퍼·download.py 를 덮거나 더함),
+download.py 로 오프라인 묶음을 만들어 인터넷을 끊은 환경에서 설치 래퍼를 돈다.
+
+- Linux: docker --network none(digest 고정한 almalinux:8, glibc 2.28 하한) 안에서 래퍼 실행
+- Windows: 프로그램별 나가는 연결 차단 방화벽 규칙(Group e4-offline-check, 러너는 관리자) + 닫힌 프록시.
+  설치는 격리한 사용자 폴더에서만 돈다(러너에 남은 설치로 헛통과하지 않게)
+- 확인: 첫 설치 종료 0·"이미 설치됨" 없음·-v, 같은 묶음 재실행의 uv 해시 유지·"이미 설치됨",
+  --force 종료 0, 격리 폴더 Python 3.15 한 개, 앱 고유 추가 확인(환경변수 OFFLINE_EXTRA_CHECK, 도구 venv 의 python -c)
+- 미러·묶음·격리 폴더는 RUNNER_TEMP(없으면 작업 폴더) 아래 둔다(ARC dind 는 그 폴더 기준으로 마운트)
+- 결과는 stdout JSON, 진행·오류는 stderr. 종료 코드 0 성공, 1 실패, 2 사용법 오류
+
+예시:
+    uv run --script scripts/offline_check.py --overlay
+    uv run --script scripts/offline_check.py --tag v0.6.1
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+APP = "{{ app_name }}"
+DIST_REPO = "{{ dist_repo }}"
+DIST_URL_ENV = "{{ env_prefix }}_DIST_URL"
+{%- raw %}
+RELEASES_LATEST = "https://github.com/{repo}/releases/latest"
+RELEASE_DOWNLOAD = "https://github.com/{repo}/releases/download"
+LINUX_IMAGE = "almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342"
+FIREWALL_GROUP = "e4-offline-check"
+CLOSED_PROXY = "http://127.0.0.1:9"
+VC_DLLS = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+MOUNT_INVISIBLE_RC = 97
+TIMEOUT = 60
+ROOT = Path(__file__).resolve().parent.parent
+TAG_LOCATION_RE = re.compile(r"/releases/tag/(v\d+\.\d+\.\d+)/?$")
+USER_AGENT = f"{APP}-offline-check"
+# 래퍼·다운로더·설치 스크립트: --overlay 로 미러에 덮거나 더하는 파일(install.* 는 판을 채운 사본)
+OVERLAY_SCRIPTS = ("download.py", "install-offline.sh", "install-offline.ps1")
+FILLED_SCRIPTS = ("install.sh", "install.ps1")
+
+
+class CheckError(Exception):
+    """확인 실패(메시지는 그대로 stderr 에 출력)."""
+
+
+def log(message: str) -> None:
+    """진행·오류를 stderr 로."""
+    print(message, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- 순수 부분
+
+
+def tag_from_location(location: str) -> str:
+    """`releases/latest` 리다이렉트 Location 에서 정식판 태그를 고름."""
+    match = TAG_LOCATION_RE.search(location.strip())
+    if not match:
+        raise CheckError(f"최신 Release 태그를 못 읽음(Location: {location!r})")
+    return match.group(1)
+
+
+def parse_sums(text: str) -> dict[str, str]:
+    """SHA256SUMS 본문 → {파일 이름: sha256 소문자}."""
+    sums: dict[str, str] = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9A-Fa-f]{64})\s+\*?(\S.*?)\s*", line)
+        if match:
+            sums[match.group(2)] = match.group(1).lower()
+    return sums
+
+
+def sums_text(directory: Path) -> str:
+    """폴더의 파일(SHA256SUMS 제외)로 SHA256SUMS 본문 생성(이름순)."""
+    lines = []
+    for path in sorted(directory.iterdir()):
+        if path.is_file() and path.name != "SHA256SUMS":
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            lines.append(f"{digest}  {path.name}\n")
+    return "".join(lines)
+
+
+def write_sums(directory: Path) -> None:
+    """SHA256SUMS 를 현재 파일 기준으로 다시 만듦."""
+    (directory / "SHA256SUMS").write_text(sums_text(directory), encoding="utf-8", newline="\n")
+
+
+def fetch_bytes(url: str) -> bytes:
+    """URL(https·file) 내용을 받음(일시 오류만 3회 재시도, 4xx 는 바로 실패)."""
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as resp:
+                return resp.read()
+        except OSError as exc:
+            last = exc
+            code = getattr(exc, "code", None)
+            if isinstance(code, int) and 400 <= code < 500 and code != 429:
+                break
+            time.sleep(2**attempt)
+    raise CheckError(f"받기 실패: {url}: {last}")
+
+
+def build_mirror(base_url: str, tag: str, mirror: Path, fetch=fetch_bytes) -> Path:
+    """`<base>/<tag>/` 의 SHA256SUMS 와 거기 적힌 파일을 받아(해시 대조) `<mirror>/<tag>/` 에 둠."""
+    tag_dir = mirror / tag
+    tag_dir.mkdir(parents=True, exist_ok=True)
+    sums_raw = fetch(f"{base_url}/{tag}/SHA256SUMS")
+    sums = parse_sums(sums_raw.decode("utf-8"))
+    if not sums:
+        raise CheckError(f"SHA256SUMS 가 비었음: {base_url}/{tag}")
+    for name, want in sums.items():
+        data = fetch(f"{base_url}/{tag}/{urllib.parse.quote(name)}")
+        got = hashlib.sha256(data).hexdigest()
+        if got != want:
+            raise CheckError(f"sha256 불일치: {name}(기대 {want}, 실제 {got})")
+        (tag_dir / name).write_bytes(data)
+    (tag_dir / "SHA256SUMS").write_bytes(sums_raw)
+    return tag_dir
+
+
+def apply_overlay(tag_dir: Path, files: dict[str, Path]) -> list[str]:
+    """미러에 파일을 덮거나(있을 때) 더하고(없을 때) SHA256SUMS 를 다시 만듦. 바뀐 이름 목록 반환."""
+    changed = []
+    for name, src in sorted(files.items()):
+        existed = (tag_dir / name).exists()
+        shutil.copyfile(src, tag_dir / name)
+        changed.append(f"{name}({'덮음' if existed else '추가'})")
+    write_sums(tag_dir)
+    return changed
+
+
+def fill_installs(root: Path, tag: str, out: Path) -> dict[str, Path]:
+    """fill_install_tags.py 로 판을 채운 install.sh·install.ps1 사본을 만들어 경로 반환."""
+    out.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, str(root / "scripts" / "fill_install_tags.py"), "--out", str(out)]
+    cmd += ["--tag", tag]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=120)
+    if proc.returncode != 0:
+        raise CheckError(f"fill_install_tags.py 실패: {proc.stderr.strip() or proc.stdout.strip()}")
+    return {name: out / name for name in FILLED_SCRIPTS}
+
+
+# 확인 보고서(컨테이너·PowerShell 스크립트가 찍는 표지) 해석
+
+
+@dataclass
+class Report:
+    """설치 실행 출력 해석 결과."""
+
+    first: str = ""
+    second: str = ""
+    force: str = ""
+    codes: dict[str, str] = field(default_factory=dict)
+
+
+def section(output: str, start: str, end: str) -> str:
+    """`== start` 표지와 `end=` 코드 줄 사이의 본문."""
+    match = re.search(rf"^== {re.escape(start)}\s*$(.*?)^{re.escape(end)}=", output, re.M | re.S)
+    return match.group(1) if match else ""
+
+
+def parse_report(output: str) -> Report:
+    """표지 줄(`RC_*=`·`UV_HASH_*=`·`PY_COUNT=`·`BLOCK_*=`)과 구간 본문을 모음."""
+    codes = dict(re.findall(r"^((?:RC|UV_HASH|PY_COUNT|BLOCK)[A-Z_0-9]*)=(\S*)\s*$", output, re.M))
+    return Report(
+        first=section(output, "first install", "RC_FIRST"),
+        second=section(output, "second install", "RC_SECOND"),
+        force=section(output, "force install", "RC_FORCE"),
+        codes=codes,
+    )
+
+
+def verify_report(report: Report, want_extra: bool) -> list[str]:
+    """확인 항목별 실패 사유 목록(비면 통과)."""
+    errors: list[str] = []
+    codes = report.codes
+    blocks = {k: v for k, v in codes.items() if k.startswith("BLOCK")}
+    if not blocks:
+        errors.append("차단 확인 줄(BLOCK_*)이 없음")
+    errors += [
+        f"차단 확인 실패: {k}={v}(인터넷이 막히지 않음)" for k, v in blocks.items() if v != "ok"
+    ]
+    for key, label in (
+        ("RC_FIRST", "첫 설치"),
+        ("RC_VERSION", f"{APP} -v"),
+        ("RC_SECOND", "재실행"),
+        ("RC_FORCE", "--force"),
+    ):
+        if codes.get(key) != "0":
+            errors.append(f"{label} 종료 코드 {codes.get(key)!r}(0 이어야 함)")
+    if "이미 설치됨" in report.first:
+        errors.append("첫 설치 로그에 '이미 설치됨': 격리가 새지 않았거나 이전 설치가 남음")
+    if "설치 완료" not in report.first:
+        errors.append("첫 설치 로그에 실제 설치 줄('설치 완료')이 없음")
+    if "이미 설치됨" not in report.second:
+        errors.append("재실행 로그에 '이미 설치됨'이 없음(같은 판 건너뛰기 실패)")
+    first_hash, second_hash = codes.get("UV_HASH_1", ""), codes.get("UV_HASH_2", "")
+    if not first_hash or first_hash != second_hash:
+        errors.append(f"재실행 뒤 uv 해시가 바뀜: {first_hash!r} → {second_hash!r}")
+    if codes.get("PY_COUNT") != "1":
+        errors.append(f"격리 폴더의 Python 3.15 설치가 {codes.get('PY_COUNT')!r}개(1개여야 함)")
+    if want_extra and codes.get("RC_EXTRA") != "0":
+        errors.append(f"앱 고유 추가 확인 종료 코드 {codes.get('RC_EXTRA')!r}")
+    return errors
+
+
+def strip_uv_from_path(path_value: str, names: tuple[str, ...]) -> str:
+    """PATH 에서 uv 실행 파일이 든 폴더를 뺌(묶음의 uv 가 쓰이게, 러너에 깔린 uv 와 섞이지 않게)."""
+    kept = [
+        p
+        for p in path_value.split(os.pathsep)
+        if p and not any((Path(p) / n).exists() for n in names)
+    ]
+    return os.pathsep.join(kept)
+
+
+# ---------------------------------------------------------------- 실행: 공통
+
+
+def work_root() -> Path:
+    """미러·묶음·격리 폴더의 부모(RUNNER_TEMP, 없으면 작업 폴더)."""
+    base = os.environ.get("RUNNER_TEMP")
+    return Path(base) if base else Path.cwd() / ".offline-check"
+
+
+def resolve_tag(requested: str, repo: str) -> str:
+    """요청한 태그(빈 값이면 `releases/latest` 리다이렉트로 최신 정식판)."""
+    if requested:
+        return requested
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            return None
+
+    opener = urllib.request.build_opener(NoRedirect)
+    request = urllib.request.Request(
+        RELEASES_LATEST.format(repo=repo), headers={"User-Agent": USER_AGENT}
+    )
+    try:
+        opener.open(request, timeout=TIMEOUT)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308):
+            return tag_from_location(exc.headers.get("Location", ""))
+        raise CheckError(f"최신 Release 조회 실패: HTTP {exc.code}") from exc
+    raise CheckError("최신 Release 조회 실패: 리다이렉트가 아님")
+
+
+def make_bundle(os_name: str, tag: str, overlay: bool, work: Path, app_url: str) -> Path:
+    """미러 → (overlay) → download.py 로 묶음 zip 을 만들고 풀어 풀린 폴더를 반환."""
+    mirror = work / "mirror"
+    shutil.rmtree(mirror, ignore_errors=True)
+    tag_dir = build_mirror(app_url, tag, mirror)
+    if overlay:
+        files = {name: ROOT / "scripts" / name for name in OVERLAY_SCRIPTS}
+        files.update(fill_installs(ROOT, tag, work / "filled"))
+        log("overlay: " + ", ".join(apply_overlay(tag_dir, files)))
+    else:
+        log("overlay 없음: Release 첨부 그대로")
+    if not (tag_dir / "download.py").is_file():
+        raise CheckError(
+            f"미러에 download.py 가 없음: {tag} Release 에 첨부가 없으면 --overlay 로 실행"
+        )
+    out = work / "zips"
+    shutil.rmtree(out, ignore_errors=True)
+    env = {**os.environ, DIST_URL_ENV: mirror.as_uri()}
+    cmd = [
+        sys.executable,
+        str(tag_dir / "download.py"),
+        "--tag",
+        tag,
+        "--os",
+        os_name,
+        "--out",
+        str(out),
+    ]
+    proc = subprocess.run(
+        cmd, env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8", timeout=1800
+    )
+    if proc.returncode != 0:
+        raise CheckError(f"download.py 실패(종료 {proc.returncode}): {proc.stdout.strip()}")
+    zip_path = Path(json.loads(proc.stdout)["zips"][0]["zip"])
+    bundle = work / "bundle"
+    shutil.rmtree(bundle, ignore_errors=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(bundle)
+    (folder,) = [p for p in bundle.iterdir() if p.is_dir()]
+    log(f"묶음: {zip_path.name}({zip_path.stat().st_size / 1e6:.1f}MB)")
+    return folder
+
+
+# ---------------------------------------------------------------- 실행: Linux
+
+LINUX_SCRIPT = r"""
+set -u
+cd /bundle
+[ -f /bundle/.mount-check ] || { echo "MOUNT_INVISIBLE"; exit 97; }
+if curl -sS -m 8 -o /dev/null https://github.com; then echo "BLOCK_WEB=fail"; else echo "BLOCK_WEB=ok"; fi
+uvbin="$HOME/.local/bin/uv"
+echo "== first install"
+sh install-offline.sh 2>&1; echo "RC_FIRST=$?"
+echo "UV_HASH_1=$(sha256sum "$uvbin" | cut -d' ' -f1)"
+"$HOME/.local/bin/$APP" -v 2>&1; echo "RC_VERSION=$?"
+echo "== second install"
+sh install-offline.sh 2>&1; echo "RC_SECOND=$?"
+echo "UV_HASH_2=$(sha256sum "$uvbin" | cut -d' ' -f1)"
+echo "== force install"
+sh install-offline.sh --force 2>&1; echo "RC_FORCE=$?"
+echo "PY_COUNT=$(find "$HOME/.local/share/uv/python" -mindepth 1 -maxdepth 1 -type d -name 'cpython-3.15.*' | wc -l)"
+if [ -n "${EXTRA:-}" ]; then
+  echo "== extra check"
+  "$("$uvbin" tool dir)/$APP/bin/python" -c "$EXTRA" 2>&1; echo "RC_EXTRA=$?"
+fi
+"""
+
+
+def run_linux(bundle: Path, work: Path, extra: str) -> str:
+    """docker --network none 컨테이너 한 번 안에서 설치 시나리오를 돌려 출력 반환."""
+    home = work / "home"
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
+    (bundle / ".mount-check").write_text("ok\n", encoding="utf-8")
+    cmd = [
+        "docker", "run", "--rm", "--network", "none",
+        "-u", f"{os.getuid()}:{os.getgid()}",  # type: ignore[attr-defined]
+        "-e", "HOME=/home/check", "-e", f"APP={APP}", "-e", f"EXTRA={extra}",
+        "-v", f"{bundle}:/bundle", "-v", f"{home}:/home/check",
+        LINUX_IMAGE, "bash", "-c", LINUX_SCRIPT,
+    ]  # fmt: skip
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=3000,
+    )
+    sys.stderr.write(proc.stdout)
+    if proc.returncode == MOUNT_INVISIBLE_RC or "MOUNT_INVISIBLE" in proc.stdout:
+        raise CheckError(f"컨테이너에서 묶음 폴더가 안 보임(dind 마운트 기준 폴더 확인): {bundle}")
+    if proc.returncode != 0 and "RC_FIRST=" not in proc.stdout:
+        raise CheckError(f"docker run 실패(종료 {proc.returncode})")
+    return proc.stdout
+
+
+# ---------------------------------------------------------------- 실행: Windows
+
+WINDOWS_SCRIPT = r"""
+$ErrorActionPreference = 'Continue'
+$App = $env:OC_APP
+$B = $env:OC_BUNDLE
+Set-Location -LiteralPath $B
+function Run-Wrapper([string[]]$WrapperArgs) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $B 'install-offline.ps1') @WrapperArgs 2>&1 | ForEach-Object { "$_" }
+    $global:wrapperRc = $LASTEXITCODE
+}
+function Hash-Of([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+    return 'none'
+}
+# 차단 사전 확인: 프록시 환경변수 없이(방화벽 자체) 웹 요청과 묶음 uv 의 원격 접근이 모두 실패해야 함
+$saved = @{}
+foreach ($n in 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy') {
+    $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process')
+    [Environment]::SetEnvironmentVariable($n, $null, 'Process')
+}
+try { Invoke-WebRequest -Uri 'https://github.com' -UseBasicParsing -TimeoutSec 8 | Out-Null; Write-Output 'BLOCK_WEB=fail' } catch { Write-Output 'BLOCK_WEB=ok' }
+'requests' | & (Join-Path $B 'uv\uv.exe') pip compile - --python-platform x86_64-pc-windows-msvc --python-version 3.15 --only-binary ':all:' --no-config --no-cache -q 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Output 'BLOCK_UV=ok' } else { Write-Output 'BLOCK_UV=fail' }
+foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
+$uv = Join-Path $env:USERPROFILE '.local\bin\uv.exe'
+Write-Output '== first install'
+Run-Wrapper @()
+Write-Output "RC_FIRST=$global:wrapperRc"
+Write-Output "UV_HASH_1=$(Hash-Of $uv)"
+& (Join-Path $env:UV_TOOL_BIN_DIR "$App.exe") -v 2>&1 | ForEach-Object { "$_" }
+Write-Output "RC_VERSION=$LASTEXITCODE"
+Write-Output '== second install'
+Run-Wrapper @()
+Write-Output "RC_SECOND=$global:wrapperRc"
+Write-Output "UV_HASH_2=$(Hash-Of $uv)"
+Write-Output '== force install'
+Run-Wrapper @('-Force')
+Write-Output "RC_FORCE=$global:wrapperRc"
+$pyCount = @(Get-ChildItem -LiteralPath $env:UV_PYTHON_INSTALL_DIR -Directory | Where-Object { $_.Name -match '^cpython-3\.15\.\d+-' }).Count
+Write-Output "PY_COUNT=$pyCount"
+if ($env:OC_EXTRA) {
+    Write-Output '== extra check'
+    & (Join-Path $env:UV_TOOL_DIR "$App\Scripts\python.exe") -c $env:OC_EXTRA 2>&1 | ForEach-Object { "$_" }
+    Write-Output "RC_EXTRA=$LASTEXITCODE"
+}
+"""
+
+
+def ps51_env(base: dict[str, str]) -> dict[str, str]:
+    """PowerShell 5.1 자식용 환경: PSModulePath 를 뺀다.
+
+    워크플로 step 기본 셸 pwsh 7 의 PSModulePath 를 물려받으면 5.1 이 내장 모듈을 못 불러
+    Get-FileHash 등이 'not recognized' 로 실패한다(빼면 5.1 이 제 기본값을 다시 만든다).
+    """
+    return {k: v for k, v in base.items() if k.upper() != "PSMODULEPATH"}
+
+
+def powershell(command: str, **kwargs) -> subprocess.CompletedProcess[str]:  # noqa: ANN003
+    """PowerShell 5.1 로 명령 하나 실행."""
+    cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]
+    kwargs.setdefault("env", ps51_env(dict(os.environ)))
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        **kwargs,
+    )
+
+
+def vc_runtime_present() -> bool:
+    """System32 에 VC++ 런타임 DLL 셋이 모두 있는지."""
+    sys32 = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+    return all((sys32 / dll).is_file() for dll in VC_DLLS)
+
+
+def block_programs(programs: list[Path]) -> None:
+    """프로그램마다 나가는 연결 차단 규칙을 Group 이름으로 검(경로가 아직 없어도 됨)."""
+    for program in programs:
+        name = f"e4-offline-check {program.name}"
+        command = (
+            f"New-NetFirewallRule -DisplayName '{name}' -Group '{FIREWALL_GROUP}' -Direction Outbound "
+            f"-Action Block -Program '{program}' | Out-Null"
+        )
+        proc = powershell(command)
+        if proc.returncode != 0:
+            raise CheckError(
+                f"방화벽 규칙 추가 실패({program}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+
+
+def remove_rules() -> None:
+    """남은 차단 규칙 정리(없어도 오류 아님)."""
+    powershell(f"Remove-NetFirewallRule -Group '{FIREWALL_GROUP}' -ErrorAction SilentlyContinue")
+
+
+def check_vc_redist(bundle: Path) -> list[str]:
+    """묶음의 vc_redist: SHA256SUMS 해시와 Authenticode(Valid·서명자 Microsoft) 확인."""
+    exe = bundle / "vcredist" / "vc_redist.x64.exe"
+    if not exe.is_file():
+        return []
+    errors = []
+    want = parse_sums((bundle / "SHA256SUMS").read_text(encoding="utf-8")).get(
+        "vcredist/vc_redist.x64.exe"
+    )
+    got = hashlib.sha256(exe.read_bytes()).hexdigest()
+    if got != want:
+        errors.append(f"vc_redist sha256 불일치(기대 {want}, 실제 {got})")
+    proc = powershell(
+        f"$s = Get-AuthenticodeSignature -LiteralPath '{exe}'; "
+        'Write-Output "$($s.Status)|$($s.SignerCertificate.Subject)"'
+    )
+    status, _, subject = proc.stdout.strip().partition("|")
+    log(f"vc_redist 서명: {status} {subject}")
+    if status != "Valid" or "Microsoft" not in subject:
+        errors.append(f"vc_redist 서명 확인 실패: {status} {subject}")
+    return errors
+
+
+def run_windows(bundle: Path, work: Path, extra: str) -> tuple[str, list[str]]:
+    """격리 사용자 폴더·방화벽 차단 아래 PS 5.1 로 시나리오 실행. (출력, 추가 오류) 반환."""
+    iso = work / "iso"
+    shutil.rmtree(iso, ignore_errors=True)
+    dirs = {
+        name: iso / name
+        for name in ("home", "appdata", "local", "tools", "bin", "pyinst", "pybin", "cache")
+    }
+    for path in dirs.values():
+        path.mkdir(parents=True)
+    env = {
+        **os.environ,
+        "USERPROFILE": str(dirs["home"]), "APPDATA": str(dirs["appdata"]), "LOCALAPPDATA": str(dirs["local"]),
+        "UV_TOOL_DIR": str(dirs["tools"]), "UV_TOOL_BIN_DIR": str(dirs["bin"]),
+        "UV_PYTHON_INSTALL_DIR": str(dirs["pyinst"]), "UV_PYTHON_BIN_DIR": str(dirs["pybin"]),
+        "UV_CACHE_DIR": str(dirs["cache"]), "UV_NO_MODIFY_PATH": "1",
+        "HTTP_PROXY": CLOSED_PROXY, "HTTPS_PROXY": CLOSED_PROXY, "ALL_PROXY": CLOSED_PROXY,
+        "OC_APP": APP, "OC_BUNDLE": str(bundle), "OC_EXTRA": extra,
+    }  # fmt: skip
+    env = ps51_env(env)
+    env["PATH"] = strip_uv_from_path(env.get("PATH", ""), ("uv.exe",))
+    errors: list[str] = []
+    errors += check_vc_redist(bundle)
+    log(
+        f"러너 VC++ 런타임 DLL 셋({', '.join(VC_DLLS)}): {'있음' if vc_runtime_present() else '없음'}"
+    )
+    sys32 = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+    programs = [
+        sys32 / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        sys32 / "SysWOW64" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        bundle / "uv" / "uv.exe",
+        dirs["home"] / ".local" / "bin" / "uv.exe",
+    ]
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        programs.append(Path(pwsh))
+    remove_rules()
+    script = work / "scenario.ps1"
+    script.write_text("\ufeff" + WINDOWS_SCRIPT, encoding="utf-8", newline="\r\n")
+    try:
+        block_programs(programs)
+        cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3000,
+        )
+    finally:
+        remove_rules()
+    sys.stderr.write(proc.stdout)
+    present = vc_runtime_present()
+    log(f"설치 뒤 VC++ 런타임 DLL 셋: {'있음' if present else '없음'}")
+    if extra and not present:
+        has_redist = (bundle / "vcredist" / "vc_redist.x64.exe").is_file()
+        errors.append(
+            "러너에 VC++ 런타임이 없고 "
+            + ("래퍼의 설치가 반영되지 않음" if has_redist else "묶음에도 vc_redist 가 없음")
+        )
+    return proc.stdout, errors
+
+
+# ---------------------------------------------------------------- 진입
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """인자 파서."""
+    parser = argparse.ArgumentParser(
+        description="오프라인 설치 확인(공개 dist Release 미러 → 묶음 → 인터넷 차단 설치)",
+        epilog="종료 코드: 0 성공, 1 실패, 2 사용법 오류. 앱 고유 추가 확인은 환경변수 OFFLINE_EXTRA_CHECK.",
+    )
+    parser.add_argument(
+        "--tag",
+        default=os.environ.get("OFFLINE_TAG", ""),
+        help="확인할 정식판 태그(비우면 최신, 환경변수 OFFLINE_TAG)",
+    )
+    parser.add_argument(
+        "--overlay",
+        action="store_true",
+        default=os.environ.get("OFFLINE_OVERLAY", "") == "1",
+        help="브랜치의 래퍼·download.py·설치 스크립트를 미러에 덮거나 더함(환경변수 OFFLINE_OVERLAY=1)",
+    )
+    parser.add_argument(
+        "--os",
+        dest="os_name",
+        choices=("linux", "windows"),
+        default="windows" if sys.platform == "win32" else "linux",
+    )
+    parser.add_argument("--work", type=Path, default=None, help="작업 폴더(기본 RUNNER_TEMP 아래)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """진입점."""
+    args = build_parser().parse_args(argv)
+    extra = os.environ.get("OFFLINE_EXTRA_CHECK", "").strip()
+    started = time.perf_counter()
+    work = args.work or work_root() / "offline-check"
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        tag = resolve_tag(args.tag, DIST_REPO)
+        log(f"확인 대상: {APP} {tag}({args.os_name}, overlay={args.overlay})")
+        base = os.environ.get(DIST_URL_ENV) or RELEASE_DOWNLOAD.format(repo=DIST_REPO)
+        os.environ.pop(DIST_URL_ENV, None)
+        bundle = make_bundle(args.os_name, tag, args.overlay, work, base)
+        extra_errors: list[str] = []
+        if args.os_name == "linux":
+            output = run_linux(bundle, work, extra)
+        else:
+            output, extra_errors = run_windows(bundle, work, extra)
+        errors = verify_report(parse_report(output), bool(extra)) + extra_errors
+    except (CheckError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        log(f"오프라인 설치 확인 실패: {exc}")
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    elapsed = round(time.perf_counter() - started, 1)
+    log(f"소요 시간 {elapsed}초, 작업 폴더 사용량: {shutil.disk_usage(work).free / 1e9:.1f}GB 남음")
+    for error in errors:
+        log(f"실패: {error}")
+    print(
+        json.dumps(
+            {
+                "ok": not errors,
+                "tag": tag,
+                "os": args.os_name,
+                "errors": errors,
+                "seconds": elapsed,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 1 if errors else 0
+
+
+def _utf8_streams() -> None:
+    """표준 스트림 UTF-8 고정(로캘 기본 인코딩 의존 방지)."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+if __name__ == "__main__":
+    _utf8_streams()
+    sys.exit(main())
+{%- endraw %}

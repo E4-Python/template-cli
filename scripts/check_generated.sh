@@ -141,11 +141,14 @@ check_one() {
   fi
   # 배포 저장소 README 원본(생성물 .gitignore 의 /dist/* 예외. 템플릿 쪽에서도 ignore 에 걸려 빠지기 쉬움)
   test -f "$dest/dist/README.md"
-  # 오프라인 묶음 만들기(download 셋)·설치 래퍼 둘, release.yml 첨부·dist_expect·dist_branch_files 에 반영
+  # 오프라인 묶음 만들기(download 셋)·설치 래퍼 둘·설치 확인(offline_check), release.yml 첨부·dist_expect·dist_branch_files 에 반영
   local f
-  for f in download.py download.sh download.ps1 install-offline.sh install-offline.ps1; do
+  for f in download.py download.sh download.ps1 install-offline.sh install-offline.ps1 offline_check.py; do
     test -f "$dest/scripts/$f"
   done
+  # 오프라인 설치 확인 워크플로(실제 실행은 앱 저장소 PR 이 함: 템플릿 저장소에는 Release 가 없음)
+  test -f "$dest/.github/workflows/offline-check.yml"
+  grep -q 'scripts/offline_check.py' "$dest/.github/workflows/offline-check.yml"
   for f in assets/download.sh assets/download.ps1 assets/download-iex.ps1 assets/download.py \
     assets/install-offline.sh assets/install-offline.ps1 'download-iex.ps1=download.ps1' \
     '^        download.py$' '^        install-offline.ps1$'; do

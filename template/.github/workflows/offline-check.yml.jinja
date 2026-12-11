@@ -1,0 +1,117 @@
+# 오프라인 설치 확인: 공개 dist Release 로 만든 묶음을 인터넷을 끊고 설치(Linux 는 docker --network none,
+# Windows 는 프로그램별 방화벽 차단). 토큰·secret 을 쓰지 않는다(공개 dist 만 받음).
+# - PR(설치 스크립트·래퍼·다운로더 변경): 최신 정식판 Release 위에 브랜치 파일을 덮어(--overlay) 확인한다.
+#   검사 대상 wheel 은 PR 코드가 아니라 최신 정식판 wheel 이다(앱 코드 변경은 다음 정식판 뒤 workflow_run 이 확인).
+# - workflow_run: release 가 성공하면(정식판 push 또는 수동 실행의 cut) 최신 Release 를 그대로 확인한다
+#   (dependencies 변경은 Release 뒤에만 드러나서 필요).
+# - 수동: tag(빈 값이면 최신)·overlay 를 고른다.
+# 제한 시간 30분은 첫 실행 전의 값이다: 첫 실행(앱 의존이 큰 경우)에서 로그의 소요 시간·df 를 보고 여기에 실측을 적어 조정한다.
+# Linux 파드 임시 저장소가 모자라면 역할 linux-large 로 바꾼다.
+# concurrency 는 두지 않는다: Windows 러너(win-vm 은 job 마다 스냅샷 복원, windows-latest 도 일회용)가 일회용이라
+# 방화벽 규칙 잔류·동시 job 간섭이 구조상 없고, 저장소 단위 concurrency 는 저장소 간 직렬화도 못 한다.
+name: offline-check
+
+on:
+  pull_request:
+    paths:
+      - scripts/download.py
+      - scripts/install.sh
+      - scripts/install.ps1
+      - scripts/install-offline.sh
+      - scripts/install-offline.ps1
+      - scripts/fill_install_tags.py
+      - scripts/offline_check.py
+      - .github/workflows/offline-check.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 확인할 정식판 태그(빈 값이면 최신)
+        type: string
+        default: ''
+      overlay:
+        description: true 면 브랜치의 래퍼·download.py·설치 스크립트를 Release 위에 덮어 확인
+        type: boolean
+        default: true
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+# 소스 읽기만 필요
+permissions:
+  contents: read
+
+env:
+  # PR 은 overlay, 수동은 입력, workflow_run 은 Release 그대로
+{%- raw %}
+  OFFLINE_OVERLAY: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.overlay)) && '1' || '0' }}
+  OFFLINE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+{%- endraw %}
+  # --- 앱 고유: 설치된 tool venv 의 python -c 로 도는 추가 확인(비우면 건너뜀) ---
+  OFFLINE_EXTRA_CHECK: ''
+  # --- 앱 고유 끝 ---
+
+jobs:
+  runner:
+    # release 가 실패했거나 개발판 push 면 건너뜀(수동·cut 의 workflow_dispatch 실행은 받음)
+{%- raw %}
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v'))))
+    runs-on: ${{ vars.RUNNER_LIGHT || 'ubuntu-latest' }}
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      map: ${{ steps.pick.outputs.map }}
+    steps:
+      - id: pick
+        uses: E4-Actions/workflows/actions/pick-runner@v1
+        with:
+          status_url: ${{ vars.ARC_STATUS_URL }}
+
+  linux:
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.map).linux }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        # release.yml 의 uv_version 과 같은 값
+        with:
+          version: '0.13.13'
+      - name: 환경 확인(소요 시간·저장소 여유)
+        run: |
+          date -u
+          df -h "${RUNNER_TEMP:-.}" .
+          docker version --format '{{.Server.Version}}'
+      - run: uv run --script scripts/offline_check.py --os linux
+      - name: 끝난 뒤 저장소 여유
+        if: always()
+        run: |
+          date -u
+          df -h "${RUNNER_TEMP:-.}"
+
+  windows:
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.map).windows }}
+    timeout-minutes: 30
+    steps:
+      - name: 남은 차단 규칙 정리(러너 구성이 바뀔 때 대비)
+        shell: powershell
+        run: Remove-NetFirewallRule -Group e4-offline-check -ErrorAction SilentlyContinue
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: '0.13.13'
+      - name: 환경 확인(시각·저장소 여유)
+        shell: powershell
+        run: |
+          Get-Date -Format o
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+      - run: uv run --script scripts/offline_check.py --os windows
+      - name: 차단 규칙 정리
+        if: always()
+        shell: powershell
+        run: Remove-NetFirewallRule -Group e4-offline-check -ErrorAction SilentlyContinue
+{%- endraw %}

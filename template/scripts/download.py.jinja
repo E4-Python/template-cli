@@ -81,6 +81,24 @@ COMPILE_EXTRA_ARGS: list[str] = []
 OVERRIDES = ""
 # --- 앱 고유 끝 ---
 
+# --- 앱 고유: Windows VC++ 런타임 동봉 ---
+# True 면 Windows 묶음에 vcredist/vc_redist.x64.exe 를 넣음(torch 등 C++ 런타임이 필요한 앱)
+WINDOWS_VC_REDIST: bool = False
+# 고정 주소와 sha256(aka.ms 는 늘 최신판으로 바뀌어 해시를 고정할 수 없음).
+# 판 갱신: `curl -sI https://aka.ms/vs/17/release/vc_redist.x64.exe` 의 301 Location 으로
+# URL 을 바꾸고, 그 파일을 받아 `sha256sum` 한 값으로 SHA256 을 바꾼다(두 상수만 바꿈).
+VC_REDIST_URL = (
+    "https://download.visualstudio.microsoft.com/download/pr/"
+    "3d45ef10-4d79-4d96-ba6f-3b0615ee9602/"
+    "CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe"
+)
+VC_REDIST_SHA256 = "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"
+VC_REDIST_UPDATE_HINT = (
+    "VC_REDIST_URL·VC_REDIST_SHA256 갱신 필요: aka.ms/vs/17/release/vc_redist.x64.exe 의 "
+    "301 Location 으로 URL 을, 받은 파일의 sha256sum 으로 해시를 바꿀 것"
+)
+# --- 끝 ---
+
 T = TypeVar("T")
 
 
@@ -148,6 +166,12 @@ def open_url(url: str) -> IO[bytes]:
     return urllib.request.urlopen(request, timeout=TIMEOUT)
 
 
+def open_head(url: str) -> IO[bytes]:
+    """URL 에 HEAD 요청(시험이 바꿔 끼우는 지점)."""
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
+    return urllib.request.urlopen(request, timeout=TIMEOUT)
+
+
 def _sleep(seconds: float) -> None:
     time.sleep(seconds)
 
@@ -176,6 +200,26 @@ def fetch_bytes(url: str) -> bytes:
             return resp.read()
 
     return with_retries(once, url)
+
+
+def vc_redist_sources(target: Target) -> list[Source]:
+    """켜져 있고 Windows 일 때만 VC++ 런타임 Source(저장 `vcredist/vc_redist.x64.exe`)."""
+    if not (WINDOWS_VC_REDIST and target.os_name == "windows"):
+        return []
+    return [Source(VC_REDIST_URL, "vc_redist.x64.exe", VC_REDIST_SHA256, "vcredist")]
+
+
+def check_url_alive(url: str) -> None:
+    """HEAD 로 주소 생존 확인(실패하면 갱신 방법을 담아 BundleError)."""
+
+    def once() -> None:
+        with open_head(url):
+            return None
+
+    try:
+        with_retries(once, url)
+    except BundleError as exc:
+        raise BundleError(f"{exc}; {VC_REDIST_UPDATE_HINT}") from exc
 
 
 def fetch_text(url: str) -> str:
@@ -784,8 +828,9 @@ def assemble(
     top = dist.per_os[target.os_name]
     uv_src = uv_source(uv_ver, target)
     py_src = python_source(pick_python(python_entries, target), pbs_sums)
-    fetched = fetch_all(run.cache, [*top, uv_src, py_src], run.jobs)
-    for source in [*top, py_src]:
+    vc = vc_redist_sources(target)
+    fetched = fetch_all(run.cache, [*top, uv_src, py_src, *vc], run.jobs)
+    for source in [*top, py_src, *vc]:
         entries.append(Entry(f"{source.folder}/{source.name}".lstrip("/"), fetched[source], 0))
     uv_bin = stage / "uv" / target.uv_member
     extract_uv(fetched[uv_src], target.uv_member, uv_bin)
@@ -818,6 +863,10 @@ def run_check(run: Run) -> dict[str, Any]:
     """확인 모드: 받기 없이 Release 에 필요한 파일이 갖춰졌는지만 봄."""
     dist = resolve_dist(run.tag, run.targets)
     counts = {os_name: len(files) for os_name, files in dist.per_os.items()}
+    for target in run.targets:
+        for source in vc_redist_sources(target):
+            check_url_alive(source.url)
+            counts[target.os_name] += 1
     log(f"확인 완료: {APP} {run.tag}, 의존 {', '.join(d.wheel for d in dist.deps)}, 파일 {counts}")
     return {"ok": True, "check": True, "tag": run.tag, "files": counts}
 

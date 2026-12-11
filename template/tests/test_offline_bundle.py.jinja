@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import sys
 import tarfile
 import urllib.error
@@ -62,6 +63,7 @@ def dl() -> ModuleType:
     # (앱이 그 구간을 채워도 이 시험은 그대로 통과)
     mod.COMPILE_EXTRA_ARGS = []
     mod.OVERRIDES = ""
+    mod.WINDOWS_VC_REDIST = False
     return mod
 
 
@@ -122,6 +124,7 @@ def _sums(files: dict[str, bytes]) -> bytes:
 def world(dl: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> World:
     w = World()
     monkeypatch.setattr(dl, "open_url", w.open)
+    monkeypatch.setattr(dl, "open_head", w.open)
     monkeypatch.setattr(dl, "_sleep", lambda seconds: None)
     monkeypatch.setenv(APP_ENV, f"{FAKE}/app")
     for wheel, _repo, _tag in DEPS:
@@ -361,6 +364,70 @@ def test_windows_zip_has_ps1_files_and_decoded_torch_name(
     )
     with zipfile.ZipFile(zip_path) as zf:
         assert zf.read(f"{root}/install-offline.ps1").startswith(b"\xef\xbb\xbf")
+
+
+VC_PATH = "vcredist/vc_redist.x64.exe"
+
+
+def _enable_vc(dl: ModuleType, world: World, monkeypatch: pytest.MonkeyPatch) -> bytes:
+    blob = b"VC-REDIST"
+    monkeypatch.setattr(dl, "WINDOWS_VC_REDIST", True)
+    monkeypatch.setattr(dl, "VC_REDIST_SHA256", _sha(blob))
+    world.put(dl.VC_REDIST_URL, blob)
+    return blob
+
+
+def test_vc_redist_hash_constant_is_lowercase_hex_and_in_url(dl: ModuleType) -> None:
+    assert re.fullmatch(r"[0-9a-f]{64}", dl.VC_REDIST_SHA256)
+    assert dl.VC_REDIST_SHA256 in dl.VC_REDIST_URL.lower()
+    assert dl.VC_REDIST_URL.startswith("https://download.visualstudio.microsoft.com/")
+
+
+def test_vc_redist_only_in_windows_zip_when_enabled(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blob = _enable_vc(dl, world, monkeypatch)
+    rc, result = _run(dl, tmp_path)
+    assert rc == 0
+    for item in result["zips"]:
+        zip_path = Path(item["zip"])
+        root = zip_path.stem
+        names = _zip_names(zip_path)
+        if item["os"] == "windows":
+            assert f"{root}/{VC_PATH}" in names
+            with zipfile.ZipFile(zip_path) as zf:
+                assert zf.read(f"{root}/{VC_PATH}") == blob
+                assert VC_PATH in zf.read(f"{root}/SHA256SUMS").decode()
+        else:
+            assert f"{root}/{VC_PATH}" not in names
+
+
+def test_vc_redist_absent_by_default(dl: ModuleType, world: World, tmp_path: Path) -> None:
+    rc, result = _run(dl, tmp_path)
+    assert rc == 0
+    for item in result["zips"]:
+        assert not [n for n in _zip_names(Path(item["zip"])) if "vcredist" in n]
+
+
+def test_vc_redist_hash_mismatch_names_update_hint(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_vc(dl, world, monkeypatch)
+    world.put(dl.VC_REDIST_URL, b"CHANGED")
+    rc, result = _run(dl, tmp_path, "--os", "windows")
+    assert rc == 1
+    assert "vc_redist.x64.exe" in result["error"] and "sha256 불일치" in result["error"]
+
+
+def test_check_mode_probes_vc_redist_url(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_vc(dl, world, monkeypatch)
+    rc, _ = _run(dl, tmp_path, "--check")
+    assert rc == 0 and dl.VC_REDIST_URL in world.requests
+    del world.files[dl.VC_REDIST_URL]
+    rc, result = _run(dl, tmp_path, "--check")
+    assert rc == 1 and "갱신 필요" in result["error"]
 
 
 def test_compile_gets_dist_wheel_paths_and_overrides(

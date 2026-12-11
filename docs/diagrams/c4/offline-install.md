@@ -27,3 +27,8 @@ flowchart LR
   zip -.->|"USB 복사"| wrap
   wrap -->|"UV_* 환경 [파일]"| inst
 ```
+
+## 설치 확인(CI)
+
+생성되는 앱의 `offline-check.yml` 이 `scripts/offline_check.py` 로 공개 dist Release 미러 → 묶음 → 인터넷 차단 설치를 돌린다
+(Linux: `docker --network none`, Windows: 프로그램별 방화벽 차단 + 격리 사용자 폴더). VC++ 런타임 없는 PC 의 안내(종료 3)·표준 사용자 SSH·비관리자 실행은 CI 로 못 보고 검증 VM 으로 확인한다.

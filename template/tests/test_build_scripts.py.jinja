@@ -363,7 +363,7 @@ def test_tag_option_is_required(ft: ModuleType, tmp_path: Path) -> None:
 
 
 def test_install_ps1_scheduled_task_lookup_is_guarded() -> None:
-    """예약 작업 조회는 헬퍼의 try 안에서만 (SSH 표준 사용자의 CIM 거부는 종료 오류라 -ErrorAction 으로 안 막힘)."""
+    """예약 작업 조회는 헬퍼의 try 안에서만(SSH 표준 사용자의 CIM 거부는 -ErrorAction 무효)."""
     text = (SCRIPTS / "install.ps1").read_text(encoding="utf-8-sig")
     helper = text[text.index("function Get-AppTasks") : text.index("function Test-TaskRunning")]
     assert "try {" in helper and "catch {" in helper

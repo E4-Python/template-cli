@@ -153,6 +153,11 @@ sha256sum -c <zip>.sha256          # Windows: (Get-FileHash <zip>).Hash 가 .sha
 크기(실측, Linux x86_64 기준): 제3자 의존이 적은 앱의 zip 은 약 126MB(Windows 약 81MB), 설치 뒤 디스크 사용은 약 291MB(zip 의 약 2.3배)였다.
 torch 같은 큰 의존이 있는 앱은 훨씬 크다(CPU torch 를 쓰는 앱은 Linux zip 약 545MB, 설치 뒤 약 1.6GB: zip 의 약 3배를 여유로 잡는다).
 
+**오프라인 설치 CI**(`offline-check.yml`, `scripts/offline_check.py`): 공개 dist Release 로 묶음을 만들어 인터넷을 끊고 설치한다(Linux 는 `docker --network none`
+의 `almalinux:8`, Windows 는 프로그램별 방화벽 차단과 격리한 사용자 폴더). 첫 설치·같은 묶음 재실행(uv 해시 유지)·`--force`·Python 1개·앱 고유 추가 확인
+(`OFFLINE_EXTRA_CHECK`)을 본다. 설치 스크립트·래퍼 변경 PR 은 최신 정식판 위에 브랜치 파일을 덮어 확인하고(PR 코드의 wheel 이 아니라 최신 정식판 wheel 을 검사), release 성공 뒤에도 돈다.
+CI 로 못 보는 것: 표준 사용자 SSH(CIM 거부), VC++ 런타임이 없는 PC 의 래퍼 안내·종료 3(CI 는 관리자라 바로 설치), 관리자가 아닌 실행. 이 셋은 설치 코드를 바꿀 때만 깨끗한 검증 VM 으로 확인한다.
+
 앱 고유 설정(`scripts/download.py` 의 `# --- 앱 고유: 제3자 wheel 해결 추가 인자·overrides ---` 구간): 제3자 wheel 을 풀 때 쓸 추가 인자
 (`COMPILE_EXTRA_ARGS`, 예 `["--torch-backend", "cpu"]`)와 `overrides.txt` 내용(`OVERRIDES`)을 적는다. `install.sh`·`install.ps1` 의 앱 고유 설치 명령과 같은 뜻이어야 한다.
 

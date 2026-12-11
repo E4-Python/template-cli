@@ -57,7 +57,12 @@ def _load(name: str) -> ModuleType:
 
 @pytest.fixture(scope="module")
 def dl() -> ModuleType:
-    return _load("download")
+    mod = _load("download")
+    # 앱 고유 구간(제3자 wheel 해결 추가 인자·overrides)을 비워 템플릿 기본 동작만 시험
+    # (앱이 그 구간을 채워도 이 시험은 그대로 통과)
+    mod.COMPILE_EXTRA_ARGS = []
+    mod.OVERRIDES = ""
+    return mod
 
 
 def _sha(data: bytes) -> str:

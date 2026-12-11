@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # {{ app_name }} 오프라인 설치 래퍼(Linux x86_64): 풀린 묶음 폴더 안의 install.sh 를 인터넷 없이 실행
 # - 묶음은 인터넷 PC 에서 download.sh(download.py)로 만든 zip 이고, 풀린 폴더 안에서 `sh install-offline.sh` 로 실행
-# - 하는 일: SHA256SUMS 로 풀린 파일 대조 → 판 비교(표 아래) → uv·Python·wheel 을 묶음에서 쓰게 환경변수를 정하고 install.sh 실행
+# - 하는 일: SHA256SUMS 로 풀린 파일 대조 → data/ 가 있으면 user_data_dir 로 복사 → 판 비교(표 아래) → uv·Python·wheel 을 묶음에서 쓰게 환경변수를 정하고 install.sh 실행
 # - 이번 설치는 늘 묶음의 uv 로 함(install.sh 가 고르는 Python 3.15 패치판이 묶음에 든 판과 맞아야 해서)
 # - PATH 에도 ~/.local/bin/uv 에도 uv 가 없을 때만 묶음의 uv 를 ~/.local/bin 에 복사하고 uv tool update-shell 실행(이미 있는 uv 는 덮어쓰지 않고 update-shell 도 안 함)
 # - 판 비교(설치된 {{ app_name }} -v ↔ 묶음 install.sh 의 판): 미설치·묶음이 새 판이면 설치, 같으면 건너뜀, 묶음이 옛 판이면 거부
@@ -68,6 +68,37 @@ while read -r want rel || [ -n "$want" ]; do
   checked=$((checked + 1))
 done <"$D/SHA256SUMS"
 note "묶음 파일 대조 완료: $checked 개"
+
+# 1-1) 데이터 파일(data/, 모델 가중치 등)을 user_data_dir 로 복사: 판 비교·"이미 설치됨" 종료보다 앞이라 같은 판 재실행에도 되살아남
+#  - 대상 ${XDG_DATA_HOME:-~/.local/share}/<앱>(e4cli user_data_dir 규칙), 같은 해시면 건너뛰고 다르면 덮어씀(이름 출력)
+#  - SHA256SUMS 로 이미 대조된 파일만 복사하고, data/ 아래 경로가 아니면 거부
+if [ -d "$D/data" ]; then
+  data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/$APP"
+  copied=0
+  skipped=0
+  while read -r _ rel || [ -n "$rel" ]; do
+    rel=${rel#\*}
+    case "$rel" in
+      data/*) ;;
+      *) continue ;;
+    esac
+    sub=${rel#data/}
+    case "/$sub/" in
+      *//* | */../* | */./* | /*:*) fail "데이터 경로 오류: $rel" ;;
+    esac
+    want=$(sha256_of "$D/$rel")
+    dest="$data_dir/$sub"
+    if [ -f "$dest" ] && [ "$(sha256_of "$dest")" = "$want" ]; then
+      skipped=$((skipped + 1))
+      continue
+    fi
+    [ ! -f "$dest" ] || note "데이터 파일 덮어씀: $dest"
+    mkdir -p "$(dirname -- "$dest")"
+    cp "$D/$rel" "$dest.tmp" && mv -f "$dest.tmp" "$dest" || fail "데이터 파일 복사 실패: $dest"
+    copied=$((copied + 1))
+  done <"$D/SHA256SUMS"
+  note "데이터 파일 복사 완료: 복사 $copied 개, 건너뜀 $skipped 개($data_dir)"
+fi
 
 [ -f "$D/install.sh" ] || fail "install.sh 없음: 이 묶음은 Linux 용이 아닐 수 있음($D)"
 [ -f "$D/uv/uv" ] || fail "묶음 uv 없음: $D/uv/uv"

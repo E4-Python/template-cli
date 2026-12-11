@@ -1,7 +1,7 @@
 ﻿# {{ app_name }} 오프라인 설치 래퍼(Windows x64): 풀린 묶음 폴더 안의 install.ps1 을 인터넷 없이 실행
 # - 묶음은 인터넷 PC 에서 download.ps1(download.py)로 만든 zip 이고, 풀린 폴더에서
 #   powershell -ExecutionPolicy Bypass -File install-offline.ps1 [-Force] 로 실행
-# - 하는 일: SHA256SUMS 로 풀린 파일 대조 → 판 비교(표 아래) → uv·Python·wheel 을 묶음에서 쓰게 환경변수를 정하고 install.ps1 실행
+# - 하는 일: SHA256SUMS 로 풀린 파일 대조 → data\ 가 있으면 user_data_dir 로 복사 → 판 비교(표 아래) → uv·Python·wheel 을 묶음에서 쓰게 환경변수를 정하고 install.ps1 실행
 # - 이번 설치는 늘 묶음의 uv 로 함(install.ps1 이 고르는 Python 3.15 패치판이 묶음에 든 판과 맞아야 해서)
 # - PATH 에도 %USERPROFILE%\.local\bin\uv.exe 에도 uv 가 없을 때만 묶음의 uv 를 거기에 복사하고 uv tool update-shell 실행(이미 있는 uv 는 덮어쓰지 않고 update-shell 도 안 함)
 # - 판 비교(설치된 {{ app_name }} -v ↔ 묶음 install.ps1 의 판): 미설치·묶음이 새 판이면 설치, 같으면 건너뜀, 묶음이 옛 판이면 거부
@@ -55,6 +55,35 @@ $installScript = Join-Path $D 'install.ps1'
 $bundleUv = Join-Path $D 'uv\uv.exe'
 if (-not (Test-Path -LiteralPath $installScript)) { Fail "install.ps1 없음: 이 묶음은 Windows 용이 아닐 수 있음($D)" }
 if (-not (Test-Path -LiteralPath $bundleUv)) { Fail "묶음 uv 없음: $bundleUv" }
+
+# 1-1) 데이터 파일(data\, 모델 가중치 등)을 user_data_dir 로 복사: 판 비교·"이미 설치됨" 종료보다 앞이라 같은 판 재실행에도 되살아남
+#  - 대상 %LOCALAPPDATA%\<앱>(비면 %USERPROFILE%\AppData\Local, e4cli user_data_dir 규칙), 같은 해시면 건너뛰고 다르면 덮어씀(이름 출력)
+#  - SHA256SUMS 로 이미 대조된 파일만 복사하고, data/ 아래 경로가 아니면 거부
+if (Test-Path -LiteralPath (Join-Path $D 'data')) {
+    $localApp = $env:LOCALAPPDATA
+    if (-not $localApp) { $localApp = Join-Path $env:USERPROFILE 'AppData\Local' }
+    $dataDir = Join-Path $localApp $App
+    $copied = 0
+    $skipped = 0
+    foreach ($line in (Get-Content -LiteralPath $sumsFile -Encoding UTF8)) {
+        if ($line -notmatch '^([0-9A-Fa-f]{64})\s+\*?(data/.+?)\s*$') { continue }
+        $want = $Matches[1].ToLowerInvariant()
+        $sub = $Matches[2].Substring(5)
+        if ($sub -match '(^|/)(\.\.?)?(/|$)|[\\:]|^/') { Fail "데이터 경로 오류: data/$sub" }
+        $src = Join-Path $D ('data\' + ($sub -replace '/', '\'))
+        $dest = Join-Path $dataDir ($sub -replace '/', '\')
+        if ((Test-Path -LiteralPath $dest) -and ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -eq $want)) {
+            $skipped++
+            continue
+        }
+        if (Test-Path -LiteralPath $dest) { Note "데이터 파일 덮어씀: $dest" }
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+        Copy-Item -LiteralPath $src -Destination "$dest.tmp" -Force
+        Move-Item -LiteralPath "$dest.tmp" -Destination $dest -Force
+        $copied++
+    }
+    Note "데이터 파일 복사 완료: 복사 $copied 개, 건너뜀 $skipped 개($dataDir)"
+}
 
 # 1-2) VC++ 런타임(묶음에 vc_redist 가 있을 때만): SHA256SUMS 대조를 마친 파일만 실행
 $vcRedist = Join-Path $D 'vcredist\vc_redist.x64.exe'

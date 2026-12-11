@@ -100,8 +100,9 @@ class Setup:
         self.write(self.toolbin / APP, body, 0o755)
 
     def run(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        base = {k: v for k, v in os.environ.items() if k != "XDG_DATA_HOME"}
         run_env = {
-            **os.environ,
+            **base,
             "HOME": str(self.home),
             "PATH": os.pathsep.join([str(self.fakebin), _path_without_uv()])
             if (self.fakebin / "uv").exists()
@@ -294,3 +295,74 @@ def test_ps1_wrapper_vc_runtime_section_is_gated_and_ordered() -> None:
         assert dll in text
     assert "1638" in text and "3010" in text
     assert "/install /quiet /norestart" in text and "exit 3" in text
+
+
+def _add_data(env: Setup, rel: str = "models/m.pt", text: str = "weights") -> None:
+    (env.bundle / "data" / rel).parent.mkdir(parents=True, exist_ok=True)
+    env.write(env.bundle / "data" / rel, text, 0o644)
+    env.seal()
+
+
+@pytest.mark.parametrize("use_xdg", [False, True])
+def test_copies_data_files_to_user_data_dir(env: Setup, use_xdg: bool) -> None:
+    """data/ 는 XDG_DATA_HOME 이 있으면 그 아래, 없으면 ~/.local/share 아래 <앱> 으로 복사."""
+    _add_data(env)
+    extra = {"XDG_DATA_HOME": str(env.root / "xdg")} if use_xdg else {}
+    result = env.run(**extra)
+    assert result.returncode == 0, result.stderr
+    base = env.root / "xdg" if use_xdg else env.home / ".local" / "share"
+    assert (base / APP / "models" / "m.pt").read_text(encoding="utf-8") == "weights"
+    assert not list((base / APP).rglob("*.tmp"))
+    assert "복사 1 개" in result.stderr
+
+
+def test_data_files_restored_on_same_version_rerun(env: Setup) -> None:
+    """같은 판 재실행(이미 설치됨 종료)에도 지워진 데이터 파일이 되살아남."""
+    _add_data(env)
+    env.installed("{{ app_name }} 1.2.0")
+    dest = env.home / ".local" / "share" / APP / "models" / "m.pt"
+    result = env.run()
+    assert result.returncode == 0 and dest.is_file() and "이미 설치됨" in result.stderr
+    dest.unlink()
+    assert env.run().returncode == 0 and dest.is_file()
+
+
+def test_data_same_hash_skipped_and_different_overwritten(env: Setup) -> None:
+    _add_data(env)
+    dest = env.home / ".local" / "share" / APP / "models" / "m.pt"
+    assert env.run().returncode == 0
+    again = env.run()
+    assert "건너뜀 1 개" in again.stderr and "덮어씀" not in again.stderr
+    dest.write_text("other", encoding="utf-8")
+    result = env.run()
+    assert "데이터 파일 덮어씀" in result.stderr and str(dest) in result.stderr
+    assert dest.read_text(encoding="utf-8") == "weights"
+
+
+def test_bundle_without_data_does_not_create_data_dir(env: Setup) -> None:
+    assert env.run().returncode == 0
+    assert not (env.home / ".local" / "share" / APP).exists()
+
+
+def test_data_path_outside_data_is_rejected(env: Setup) -> None:
+    """SHA256SUMS 의 data/ 줄에 `..` 가 있으면 복사하지 않고 실패."""
+    _add_data(env)
+    sums = env.bundle / "SHA256SUMS"
+    sums.write_text(
+        sums.read_text(encoding="utf-8") + f"{hashlib.sha256(b'x').hexdigest()}  data/../evil\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = env.run()
+    assert result.returncode == 1
+    assert "묶음 파일 없음" in result.stderr or "데이터 경로 오류" in result.stderr
+    assert not (env.home / ".local" / "share" / APP / ".." / "evil").exists()
+
+
+def test_ps1_wrapper_data_copy_section_is_ordered() -> None:
+    """ps1 데이터 복사: SHA256SUMS 대조 뒤·판 비교 앞, LOCALAPPDATA 가 비면 USERPROFILE 기본값."""
+    text = WRAPPER_PS1.read_bytes().decode("utf-8-sig")
+    gate = text.index("# 1-1) 데이터 파일")
+    assert text.index("묶음 파일 대조 완료") < gate < text.index("# 3) 판 비교")
+    assert "$env:LOCALAPPDATA" in text and "AppData\\Local" in text and "$env:USERPROFILE" in text
+    assert "Move-Item" in text and ".tmp" in text and "데이터 파일 덮어씀" in text

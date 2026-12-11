@@ -1,0 +1,76 @@
+{%- set env_prefix = app_name | upper | replace('-', '_') -%}
+#!/usr/bin/env sh
+# {{ app_name }} 오프라인 설치 묶음(zip) 만들기(인터넷 PC, Linux·macOS 셸): uv 를 준비하고 같은 판의 download.py 를 받아 실행
+# - 결과 zip 은 현재 폴더에 생김. OS 기본은 둘 다(all), 고르려면 --os linux|windows 또는 환경변수 OFFLINE_OS
+# - --check(또는 OFFLINE_CHECK=1): 받기 없이 Release 파일 구성만 확인(CI 가 깨진 download 를 거름)
+# - download.py 는 공개 배포 저장소 Release(https://github.com/{{ dist_repo }})에서 받음. 기준 주소는
+#   {{ env_prefix }}_DIST_URL 로 덮어씀(…/releases/download 에 해당, install.sh 와 같음, 시험·미러용)
+# 한 줄 실행(배포 저장소 main 의 이 파일): curl -fsSL https://github.com/{{ dist_repo }}/raw/main/download.sh | bash
+#   판 고정: curl -fsSL https://github.com/{{ dist_repo }}/releases/download/<태그>/download.sh | bash
+#   OS 고르기: `| OFFLINE_OS=linux bash` 또는 `| bash -s -- --os linux`
+# 자동으로 받는 것(실행 직전 stderr 에 한 줄씩 알림):
+# - uv 가 없으면 공식 설치 스크립트(https://astral.sh/uv/install.sh) 실행
+# - 같은 태그의 download.py(Release 첨부)
+# 사용: sh download.sh [--os linux|windows|all] [--out 폴더] [--check]   (종료 코드 0 성공, 1 실패, 2 사용법 오류)
+# 본문 전체를 main 함수로 감싸 맨 끝에서 호출(받다 끊긴 스크립트가 반쯤 실행되지 않게)
+set -eu
+
+# Release 첨부 때 CI(scripts/fill_install_tags.py)가 채움
+APP_TAG="__APP_TAG__"
+APP_DIST_URL="{{ "${" ~ env_prefix }}_DIST_URL:-https://github.com/{{ dist_repo }}/releases/download}"
+
+note() { echo "$*" >&2; }
+tmp_dir=""
+cleanup() { [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"; }
+fail() { echo "$*" >&2; exit 1; }
+
+# URL($1)을 파일($2)로 받음(curl, 없으면 wget)
+fetch() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 20 --max-time 900 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$2" -T 60 "$1"
+  else
+    echo "curl·wget 없음: 둘 중 하나를 설치하고 다시 실행" >&2
+    return 1
+  fi
+}
+
+main() {
+  trap cleanup EXIT
+  case "$APP_TAG" in
+    *__*) fail "판 정보 없음(자리표시 미치환): 배포 저장소의 download.sh 사용(curl -fsSL https://github.com/{{ dist_repo }}/raw/main/download.sh | bash)" ;;
+  esac
+
+  # 1) uv 없음 → 공식 설치 스크립트, 이번 실행의 PATH 에 설치 폴더 추가
+  if ! command -v uv >/dev/null 2>&1; then
+    note "uv 없음: 공식 설치 스크립트 실행(curl -LsSf https://astral.sh/uv/install.sh | sh)"
+    if command -v curl >/dev/null 2>&1; then
+      curl -LsSf https://astral.sh/uv/install.sh | sh || fail "uv 설치 실패: https://docs.astral.sh/uv/getting-started/installation/ 참고"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -qO- https://astral.sh/uv/install.sh | sh || fail "uv 설치 실패: https://docs.astral.sh/uv/getting-started/installation/ 참고"
+    else
+      fail "uv 설치 실패: curl·wget 없음. 둘 중 하나를 설치하고 다시 실행"
+    fi
+    for d in "${UV_INSTALL_DIR:-}" "${XDG_BIN_HOME:-}" "$HOME/.local/bin"; do
+      if [ -n "$d" ] && [ -d "$d" ]; then PATH="$d:$PATH"; fi
+    done
+    export PATH
+    command -v uv >/dev/null 2>&1 || fail "uv 설치 뒤에도 uv 를 찾지 못함: 새 셸에서 다시 실행"
+  fi
+  uv=$(command -v uv)
+  note "uv 사용: $uv ($("$uv" --version))"
+
+  # 2) 같은 태그의 download.py 받기
+  tmp_dir=$(mktemp -d)
+  note "download.py 다운로드: $APP_DIST_URL/$APP_TAG/download.py"
+  fetch "$APP_DIST_URL/$APP_TAG/download.py" "$tmp_dir/download.py" ||
+    fail "download.py 받기 실패: $APP_DIST_URL/$APP_TAG/download.py(네트워크·판 태그 확인)"
+
+  # 3) 실행(결과 zip 은 현재 폴더, OFFLINE_OS·OFFLINE_CHECK 는 download.py 가 읽음)
+  rc=0
+  "$uv" run --script "$tmp_dir/download.py" --tag "$APP_TAG" "$@" || rc=$?
+  return "$rc"
+}
+
+main "$@"

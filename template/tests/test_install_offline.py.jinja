@@ -1,0 +1,263 @@
+"""scripts/install-offline.sh(오프라인 설치 래퍼) 시험: 가짜 uv·install.sh 로 환경변수·판 비교 확인.
+
+공백·한글이 든 묶음 경로로 돌린다. 설치본 시험(tests 만 복사)에서는 scripts 가 없어 건너뜀.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+WRAPPER = ROOT / "scripts" / "install-offline.sh"
+WRAPPER_PS1 = ROOT / "scripts" / "install-offline.ps1"
+pytestmark = pytest.mark.skipif(
+    not WRAPPER.is_file() or shutil.which("sh") is None or platform.system() != "Linux",
+    reason="scripts 폴더 없음(설치본 시험) 또는 Linux sh 없음",
+)
+
+APP = "{{ app_name }}"
+BUNDLE_NAME = "묶음 폴더 with space"
+
+FAKE_UV = """#!/bin/sh
+echo "uv $*" >> "$FAKE_LOG"
+echo "UVBIN $0" >> "$FAKE_LOG"
+if [ "$1 $2" = "tool dir" ]; then echo "$FAKE_BIN"; fi
+exit 0
+"""
+FAKE_INSTALL = """#!/bin/sh
+APP_TAG="v1.2.0"
+{
+  echo "INSTALL ran"
+  echo "MIRROR=$UV_PYTHON_INSTALL_MIRROR"
+  echo "LINKS=$UV_FIND_LINKS"
+  echo "OFFLINE=$UV_OFFLINE"
+  echo "OVERRIDE=${UV_OVERRIDE:-}"
+  echo "PATH0=${PATH%%:*}"
+  echo "ARG0=$0"
+} >> "$FAKE_LOG"
+exit "${FAKE_INSTALL_RC:-0}"
+"""
+
+
+def _path_without_uv() -> str:
+    """실제 uv 가 든 폴더를 뺀 PATH(PATH 에 uv 가 없는 PC 흉내)."""
+    keep = [
+        p for p in os.environ.get("PATH", "").split(os.pathsep) if not (Path(p) / "uv").exists()
+    ]
+    return os.pathsep.join(keep)
+
+
+class Setup:
+    """묶음 폴더·가짜 uv·로그를 가진 시험 환경."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.root = tmp_path
+        self.bundle = tmp_path / BUNDLE_NAME
+        self.home = tmp_path / "home"
+        self.fakebin = tmp_path / "fakebin"  # PATH 에 이미 있는 uv
+        self.toolbin = tmp_path / "toolbin"  # uv tool dir --bin
+        self.log = tmp_path / "fake.log"
+        for folder in (self.bundle / "uv", self.bundle / "wheels", self.bundle / "python"):
+            folder.mkdir(parents=True)
+        for folder in (self.home, self.fakebin, self.toolbin):
+            folder.mkdir()
+        self.log.write_text("", encoding="utf-8")
+        self.write(self.bundle / "uv" / "uv", FAKE_UV.replace("UVBIN", "BUNDLEUV"), 0o755)
+        self.write(self.bundle / "install.sh", FAKE_INSTALL, 0o644)
+        self.write(self.bundle / "wheels" / "dep.whl", "wheel", 0o644)
+        shutil.copy(WRAPPER, self.bundle / "install-offline.sh")
+        self.seal()
+
+    @staticmethod
+    def write(path: Path, text: str, mode: int) -> None:
+        path.write_text(text, encoding="utf-8", newline="\n")
+        path.chmod(mode)
+
+    def seal(self) -> None:
+        """묶음 파일의 SHA256SUMS 를 다시 씀."""
+        lines = []
+        for path in sorted(
+            p for p in self.bundle.rglob("*") if p.is_file() and p.name != "SHA256SUMS"
+        ):
+            rel = path.relative_to(self.bundle).as_posix()
+            lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {rel}\n")
+        (self.bundle / "SHA256SUMS").write_text("".join(lines), encoding="utf-8", newline="\n")
+
+    def path_uv(self) -> None:
+        """PATH 에 이미 uv 가 있는 PC."""
+        self.write(self.fakebin / "uv", FAKE_UV.replace("UVBIN", "PATHUV"), 0o755)
+
+    def installed(self, version_output: str, exit_code: int = 0) -> None:
+        """설치된 앱 실행 파일(-v 출력)."""
+        body = f'#!/bin/sh\necho "{version_output}"\nexit {exit_code}\n'
+        self.write(self.toolbin / APP, body, 0o755)
+
+    def run(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        run_env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "PATH": os.pathsep.join([str(self.fakebin), _path_without_uv()])
+            if (self.fakebin / "uv").exists()
+            else _path_without_uv(),
+            "FAKE_LOG": str(self.log),
+            "FAKE_BIN": str(self.toolbin),
+            **env,
+        }
+        return subprocess.run(
+            ["sh", str(self.bundle / "install-offline.sh"), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=run_env,
+            timeout=60,
+            check=False,
+        )
+
+    def log_text(self) -> str:
+        return self.log.read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Setup:
+    return Setup(tmp_path)
+
+
+def test_sets_env_for_space_and_korean_path_and_runs_install_as_file(env: Setup) -> None:
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+    log = env.log_text()
+    assert "INSTALL ran" in log
+    # 한글은 퍼센트 인코딩, 공백은 %20, / 는 유지
+    assert "묶음" not in log.split("MIRROR=")[1].splitlines()[0]
+    assert "MIRROR=file://" in log and "%20" in log and "/python" in log
+    assert f"ARG0={env.bundle}/install.sh" in log
+    assert "OFFLINE=1" in log
+    assert "LINKS=file://" in log and log.split("LINKS=")[1].splitlines()[0].endswith("/wheels")
+    assert f"PATH0={env.bundle}/uv" in log
+    assert "OVERRIDE=\n" in log  # overrides.txt 가 없으면 설정하지 않음
+    assert log.split("MIRROR=")[1].splitlines()[0].count("%20") == 3
+
+
+def test_mirror_decodes_back_to_bundle_python_dir(env: Setup) -> None:
+    from urllib.parse import unquote, urlparse
+
+    env.run()
+    mirror = env.log_text().split("MIRROR=")[1].splitlines()[0]
+    assert unquote(urlparse(mirror).path) == f"{env.bundle}/python"
+
+
+def test_overrides_env_set_only_when_file_exists(env: Setup) -> None:
+    env.write(env.bundle / "overrides.txt", "opencv-python ; sys_platform == 'never'\n", 0o644)
+    env.seal()
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+    value = env.log_text().split("OVERRIDE=")[1].splitlines()[0]
+    # 경로에 공백이 있어 uv 가 값을 나누지 않게 file URI
+    assert value.startswith("file://") and value.endswith("/overrides.txt") and " " not in value
+
+
+@pytest.mark.parametrize("code", [0, 3, 7])
+def test_install_exit_code_is_passed_through(env: Setup, code: int) -> None:
+    result = env.run(FAKE_INSTALL_RC=str(code))
+    assert result.returncode == code
+
+
+def test_sums_mismatch_fails_before_install(env: Setup) -> None:
+    (env.bundle / "wheels" / "dep.whl").write_text("tampered", encoding="utf-8")
+    result = env.run()
+    assert result.returncode == 1
+    assert "sha256 불일치" in result.stderr and "wheels/dep.whl" in result.stderr
+    assert "INSTALL" not in env.log_text()
+
+
+def test_missing_file_and_missing_sums_fail(env: Setup) -> None:
+    (env.bundle / "wheels" / "dep.whl").unlink()
+    assert env.run().returncode == 1
+    (env.bundle / "SHA256SUMS").unlink()
+    result = env.run()
+    assert result.returncode == 1 and "SHA256SUMS 없음" in result.stderr
+
+
+def test_unknown_option_is_usage_error(env: Setup) -> None:
+    result = env.run("--bogus")
+    assert result.returncode == 2
+
+
+def test_copies_bundle_uv_only_when_uv_missing(env: Setup) -> None:
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+    copied = env.home / ".local" / "bin" / "uv"
+    assert copied.is_file() and os.access(copied, os.X_OK)
+    assert "BUNDLEUV" in copied.read_text(encoding="utf-8")
+    assert "tool update-shell" in env.log_text()
+
+
+def test_does_not_overwrite_existing_uv(env: Setup) -> None:
+    env.path_uv()
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+    assert not (env.home / ".local" / "bin" / "uv").exists()
+    assert "tool update-shell" not in env.log_text()
+    # 이미 uv 가 있어도 이번 설치는 묶음 uv 를 앞에 둠
+    assert f"PATH0={env.bundle}/uv" in env.log_text()
+
+
+@pytest.mark.parametrize(
+    ("installed", "args", "expect_install", "code", "message"),
+    [
+        (None, [], True, 0, ""),
+        ("{{ app_name }} 1.2.0", [], False, 0, "이미 설치됨"),
+        ("{{ app_name }} 1.2.0", ["--force"], True, 0, "다시 설치"),
+        ("1.1.9", [], True, 0, "갱신"),
+        ("{{ app_name }} 1.10.0", [], False, 1, "되돌리기 거부"),
+        ("{{ app_name }} 1.10.0", ["--force"], True, 0, "되돌림"),
+        ("버전 모름", [], True, 0, "판을 읽지 못함"),
+    ],
+)
+def test_version_table(
+    env: Setup,
+    installed: str | None,
+    args: list[str],
+    expect_install: bool,
+    code: int,
+    message: str,
+) -> None:
+    if installed is not None:
+        env.installed(installed)
+    result = env.run(*args)
+    assert result.returncode == code, result.stderr
+    assert message in result.stderr
+    assert ("INSTALL ran" in env.log_text()) == expect_install
+    if code == 1:
+        assert "1.10.0" in result.stderr and "1.2.0" in result.stderr
+
+
+def test_unreadable_version_command_warns_and_installs(env: Setup) -> None:
+    env.installed("", exit_code=1)
+    result = env.run()
+    assert result.returncode == 0
+    assert "판을 읽지 못함" in result.stderr
+    assert "INSTALL ran" in env.log_text()
+
+
+def test_ps1_wrapper_has_bom_and_same_env_names() -> None:
+    """ps1 래퍼는 UTF-8 BOM 으로 시작하고 같은 환경변수·판 비교를 가짐(실행은 시험 밖)."""
+    data = WRAPPER_PS1.read_bytes()
+    assert data.startswith(b"\xef\xbb\xbf")
+    text = data.decode("utf-8-sig")
+    for token in (
+        "UV_PYTHON_INSTALL_MIRROR",
+        "UV_FIND_LINKS",
+        "UV_OFFLINE",
+        "UV_OVERRIDE",
+        "-Force",
+    ):
+        assert token in text, token
+    assert "[version]" in text and "SHA256SUMS" in text

@@ -1,0 +1,130 @@
+#!/usr/bin/env sh
+# {{ app_name }} 오프라인 설치 래퍼(Linux x86_64): 풀린 묶음 폴더 안의 install.sh 를 인터넷 없이 실행
+# - 묶음은 인터넷 PC 에서 download.sh(download.py)로 만든 zip 이고, 풀린 폴더 안에서 `sh install-offline.sh` 로 실행
+# - 하는 일: SHA256SUMS 로 풀린 파일 대조 → 판 비교(표 아래) → uv·Python·wheel 을 묶음에서 쓰게 환경변수를 정하고 install.sh 실행
+# - 이번 설치는 늘 묶음의 uv 로 함(install.sh 가 고르는 Python 3.15 패치판이 묶음에 든 판과 맞아야 해서)
+# - PATH 에 uv 가 없을 때만 묶음의 uv 를 ~/.local/bin 에 복사하고 uv tool update-shell 실행(이미 있는 uv 는 덮어쓰지 않음)
+# - 판 비교(설치된 {{ app_name }} -v ↔ 묶음 install.sh 의 판): 미설치·묶음이 새 판이면 설치, 같으면 건너뜀, 묶음이 옛 판이면 거부
+#   (--force 면 같은 판 재설치·옛 판 되돌림). 판을 읽지 못하면 경고 뒤 설치
+# 사용: sh install-offline.sh [--force]   (종료 코드 0 성공·이미 설치됨, 1 실패, 2 사용법 오류)
+set -eu
+
+APP="{{ app_name }}"
+
+note() { echo "$*" >&2; }
+fail() { echo "$*" >&2; exit 1; }
+usage() { echo "사용: sh install-offline.sh [--force]  (--force: 같은 판 재설치·옛 판 되돌림)" >&2; }
+
+force=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) force=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage; exit 2 ;;
+  esac
+done
+
+D=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+# 파일($1)의 sha256 소문자 16진수
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  else
+    fail "sha256sum·shasum 없음: 둘 중 하나를 설치하고 다시 실행"
+  fi
+}
+
+# 경로($1)를 file URI 용으로 퍼센트 인코딩(공백·한글 등, / 는 유지)
+uri_encode() {
+  printf '%s' "$1" | LC_ALL=C awk 'BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i }
+    { n = length($0); s = ""
+      for (j = 1; j <= n; j++) {
+        c = substr($0, j, 1)
+        if (c ~ "[-A-Za-z0-9_.~/]") s = s c; else s = s sprintf("%%%02X", ord[c])
+      }
+      printf "%s", s }'
+}
+
+# 값($1)에 공백이 있으면 file URI 로, 없으면 그대로(공백으로 값을 나누는 uv 환경변수용)
+path_or_uri() {
+  case "$1" in
+    *[[:space:]]*) printf 'file://%s' "$(uri_encode "$1")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# 1) 풀린 파일 대조
+[ -f "$D/SHA256SUMS" ] || fail "SHA256SUMS 없음: zip 을 다시 풀고 실행($D)"
+checked=0
+while read -r want rel || [ -n "$want" ]; do
+  [ -n "$want" ] || continue
+  rel=${rel#\*}
+  [ -f "$D/$rel" ] || fail "묶음 파일 없음: $rel (zip 을 다시 풀고 실행)"
+  got=$(sha256_of "$D/$rel")
+  [ "$got" = "$want" ] || fail "sha256 불일치: $rel(기대 $want, 실제 $got). zip 의 .sha256 대조·USB 복사 확인 뒤 다시 풀고 실행"
+  checked=$((checked + 1))
+done <"$D/SHA256SUMS"
+note "묶음 파일 대조 완료: $checked 개"
+
+[ -f "$D/install.sh" ] || fail "install.sh 없음: 이 묶음은 Linux 용이 아닐 수 있음($D)"
+[ -f "$D/uv/uv" ] || fail "묶음 uv 없음: $D/uv/uv"
+chmod +x "$D/uv/uv"
+
+# 2) uv: PATH 에 없을 때만 복사(래퍼가 PATH 를 바꾸기 전에 판정)
+if ! command -v uv >/dev/null 2>&1; then
+  bin="$HOME/.local/bin"
+  mkdir -p "$bin"
+  cp "$D/uv/uv" "$bin/uv"
+  chmod +x "$bin/uv"
+  note "uv 없음: 묶음 uv 를 $bin 에 복사"
+  "$bin/uv" tool update-shell >/dev/null 2>&1 || note "uv tool update-shell 실패: 새 셸에서 PATH 에 $bin 추가 필요"
+fi
+PATH="$D/uv:$PATH"
+export PATH
+
+# 3) 판 비교
+bundle=$(sed -n 's/^APP_TAG="v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' "$D/install.sh" | head -n 1)
+exe="$(uv tool dir --bin)/$APP"
+installed=""
+if [ -x "$exe" ]; then
+  installed=$("$exe" -v 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+  [ -n "$installed" ] || note "경고: 설치된 판을 읽지 못함($exe -v): 판 비교 없이 설치"
+fi
+if [ -z "$bundle" ]; then
+  note "경고: 묶음 판을 읽지 못함(install.sh 의 APP_TAG): 판 비교 없이 설치"
+elif [ -n "$installed" ]; then
+  if [ "$installed" = "$bundle" ]; then
+    if [ "$force" -eq 0 ]; then
+      note "이미 설치됨: $APP $installed (다시 설치하려면 --force)"
+      exit 0
+    fi
+    note "같은 판 $installed 을 다시 설치(--force)"
+  else
+    lowest=$(printf '%s\n%s\n' "$installed" "$bundle" | sort -V | head -n 1)
+    if [ "$lowest" = "$installed" ]; then
+      note "갱신: $APP $installed → $bundle"
+    elif [ "$force" -eq 0 ]; then
+      fail "더 옛 판으로 되돌리기 거부: 설치된 $installed, 묶음 $bundle (되돌리려면 --force)"
+    else
+      note "옛 판으로 되돌림(--force): $installed → $bundle"
+    fi
+  fi
+fi
+
+# 4) 묶음에서 받게 하는 환경변수(UV_OFFLINE 단독으로 충분, UV_NO_INDEX 는 쓰지 않음)
+UV_PYTHON_INSTALL_MIRROR="file://$(uri_encode "$D/python")"
+UV_FIND_LINKS="file://$(uri_encode "$D/wheels")"
+UV_OFFLINE=1
+export UV_PYTHON_INSTALL_MIRROR UV_FIND_LINKS UV_OFFLINE
+if [ -f "$D/overrides.txt" ]; then
+  UV_OVERRIDE=$(path_or_uri "$D/overrides.txt")
+  export UV_OVERRIDE
+fi
+
+# 5) 기존 설치 스크립트를 파일로 실행(폴더의 wheel 을 씀), 종료 코드는 그대로 넘김
+rc=0
+sh "$D/install.sh" || rc=$?
+exit "$rc"

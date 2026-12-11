@@ -1,0 +1,85 @@
+﻿# {{ app_name }} 오프라인 설치 묶음(zip) 만들기(인터넷 PC, Windows): uv 를 준비하고 같은 판의 download.py 를 받아 실행
+# - 결과 zip 은 현재 폴더에 생김. OS 기본은 둘 다(all), 고르려면 환경변수 OFFLINE_OS=linux|windows (irm | iex 는 인자를 못 받음)
+# - 환경변수 OFFLINE_CHECK=1: 받기 없이 Release 파일 구성만 확인(CI 가 깨진 download 를 거름)
+# - download.py 는 공개 배포 저장소 Release(https://github.com/{{ dist_repo }})에서 받음. 기준 주소는
+#   환경변수 {{ app_name | upper | replace('-', '_') }}_DIST_URL 로 덮어씀(…/releases/download 에 해당, install.ps1 과 같음, 시험·미러용)
+# 한 줄 실행(배포 저장소 main 의 이 파일. BOM 없는 사본): irm https://github.com/{{ dist_repo }}/raw/main/download.ps1 | iex
+#   (옛 Windows 는 앞에 [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; 를 붙임)
+#   OS 고르기: $env:OFFLINE_OS = 'windows'; irm … | iex
+# UTF-8 BOM: 파일 실행용(PS 5.1 -File 은 BOM 없는 UTF-8 을 CP949 로 읽음). main 에는 BOM 을 뗀 사본(download-iex.ps1)을 둠
+# 판 고정: iwr https://github.com/{{ dist_repo }}/releases/download/<태그>/download.ps1 -OutFile $env:TEMP\{{ app_name }}-download.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-download.ps1 }
+# 자동으로 받는 것(실행 직전 stderr 에 한 줄씩 알림): uv 가 없으면 공식 설치 스크립트(https://astral.sh/uv/install.ps1), 같은 태그의 download.py
+# 종료 코드: 0 성공, 1 실패(irm | iex 실행은 exit 대신 예외로 끝냄: exit 이면 부른 창이 닫힘)
+# 파일 실행 여부는 블록 인자 ScriptPath(파일로 읽은 스크립트 블록의 File)로 판정: irm | iex 는 $null
+& {
+    param([string]$ScriptPath)
+    $errorBase = $Error.Count
+    $ErrorActionPreference = 'Stop'
+    $oldOutputEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $tmpDir = $null
+    try {
+        # Release 첨부 때 CI(scripts/fill_install_tags.py)가 채움
+        $AppTag = '__APP_TAG__'
+        $AppDistUrl = if ($env:{{ app_name | upper | replace('-', '_') }}_DIST_URL) { $env:{{ app_name | upper | replace('-', '_') }}_DIST_URL } else { 'https://github.com/{{ dist_repo }}/releases/download' }
+
+        function Note([string]$Message) { [Console]::Error.WriteLine($Message) }
+        function Fail([string]$Message) {
+            [Console]::Error.WriteLine($Message)
+            if ($ScriptPath) { exit 1 }
+            throw $Message
+        }
+
+        if ($AppTag.Contains('__')) {
+            Fail '판 정보 없음(자리표시 미치환): 배포 저장소의 download.ps1 사용(irm https://github.com/{{ dist_repo }}/raw/main/download.ps1 | iex)'
+        }
+
+        function Add-SessionPath([string]$Path) {
+            if ($Path -and (Test-Path -LiteralPath $Path)) { $env:Path = "$Path;$env:Path" }
+        }
+        function Find-Uv {
+            $cmd = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { return $cmd.Source }
+            return $null
+        }
+
+        # 1) uv 없음 → 공식 설치 스크립트
+        $uv = Find-Uv
+        if (-not $uv) {
+            Note 'uv 없음: 공식 설치 스크립트 실행(irm https://astral.sh/uv/install.ps1 | iex)'
+            & powershell -NoProfile -ExecutionPolicy Bypass -Command 'irm https://astral.sh/uv/install.ps1 | iex'
+            if ($LASTEXITCODE -ne 0) {
+                Fail "uv 설치 실패: 종료 코드 $LASTEXITCODE. https://docs.astral.sh/uv/getting-started/installation/ 참고"
+            }
+            foreach ($candidate in @($env:UV_INSTALL_DIR, $env:XDG_BIN_HOME, (Join-Path $env:USERPROFILE '.local\bin'))) {
+                Add-SessionPath $candidate
+            }
+            $uv = Find-Uv
+            if (-not $uv) { Fail 'uv 설치 뒤에도 uv 를 찾지 못함: 새 PowerShell 창에서 다시 실행' }
+        }
+        Note "uv 사용: $uv ($((& $uv --version) -join ' '))"
+
+        # 2) 같은 태그의 download.py 받기(옛 PowerShell 은 TLS 1.2 를 직접 켜야 함)
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'
+        $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('{{ app_name }}-download-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        $py = Join-Path $tmpDir 'download.py'
+        $url = "$AppDistUrl/$AppTag/download.py"
+        Note "download.py 다운로드: $url"
+        try { Invoke-WebRequest -Uri $url -OutFile $py -UseBasicParsing -TimeoutSec 900 } catch {
+            Fail "download.py 받기 실패: $url(네트워크·판 태그 확인): $($_.Exception.Message)"
+        }
+
+        # 3) 실행(결과 zip 은 현재 폴더, OFFLINE_OS·OFFLINE_CHECK 는 download.py 가 읽음)
+        $env:PYTHONUTF8 = '1'
+        & $uv run --script $py --tag $AppTag
+        $code = $LASTEXITCODE
+        if ($code -ne 0) { Fail "오프라인 묶음 만들기 실패: 종료 코드 $code" }
+        while ($Error.Count -gt $errorBase) { $Error.RemoveAt(0) }
+        if ($ScriptPath) { exit 0 }
+    } finally {
+        if ($tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+        if (-not $ScriptPath) { [Console]::OutputEncoding = $oldOutputEncoding }
+    }
+} ({ }.File)

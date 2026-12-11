@@ -10,6 +10,8 @@
 - ``install-iex.ps1``: BOM 을 뗀 install.ps1 사본
   (배포 저장소 main 의 install.ps1, ``irm | iex`` 용).
   PS 5.1 iex 는 BOM 문자를 첫 줄 명령 이름으로 읽어 오류
+- ``download.sh``·``download.ps1``(오프라인 묶음 만들기 한 줄 실행)도 같은 방식으로 채움.
+  판 태그 ``__APP_TAG__`` 만 있고 의존 자리표시는 없다(``download-iex.ps1`` 은 BOM 뗀 download.ps1)
 - 결과는 stdout JSON. 종료 코드 0 성공, 1 실패, 2 사용법 오류
 
 예시:
@@ -31,11 +33,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dist_deps import DistDep, dist_deps  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ("install.sh", "install.ps1")
+INSTALL_SCRIPTS = ("install.sh", "install.ps1")
+DOWNLOAD_SCRIPTS = ("download.sh", "download.ps1")
+SCRIPTS = INSTALL_SCRIPTS + DOWNLOAD_SCRIPTS
 APP_PLACEHOLDER = "__APP_TAG__"
 LEFTOVER_RE = re.compile(rb"__TAG_[A-Za-z0-9_.-]+__")
 BOM = b"\xef\xbb\xbf"
-IEX_COPY = "install-iex.ps1"
+IEX_COPIES = {"install.ps1": "install-iex.ps1", "download.ps1": "download-iex.ps1"}
 # 정식 vX.Y.Z(-rc1 같은 꼬리 허용) 또는 개발판 X.Y.Z.devN-g<sha>
 TAG_RE = re.compile(r"v\d+\.\d+\.\d+([.-]?[0-9A-Za-z.]+)?|\d+\.\d+\.\d+\.dev\d+-g[0-9a-f]{7,40}")
 
@@ -57,11 +61,9 @@ def fill(content: bytes, app_tag: str, deps: list[DistDep]) -> bytes:
 
 
 def strip_bom(content: bytes) -> bytes:
-    """UTF-8 BOM 을 뗀 바이트(BOM 이 없으면 오류: install.ps1 은 BOM 필수)."""
+    """UTF-8 BOM 을 뗀 바이트(BOM 이 없으면 오류: install.ps1·download.ps1 은 BOM 필수)."""
     if not content.startswith(BOM):
-        raise ValueError(
-            "install.ps1 에 UTF-8 BOM 없음(PS 5.1 -File 이 한글을 깨뜨림): BOM 붙여 저장"
-        )
+        raise ValueError("ps1 에 UTF-8 BOM 없음(PS 5.1 -File 이 한글을 깨뜨림): BOM 붙여 저장")
     return content[len(BOM) :]
 
 
@@ -91,12 +93,14 @@ def main(argv: list[str] | None = None) -> int:
         args.out.mkdir(parents=True, exist_ok=True)
         written = []
         for name in SCRIPTS:
-            data = fill((ROOT / "scripts" / name).read_bytes(), app, deps)
+            # download 는 의존 자리표시가 없어 판 태그만 채우고 검사
+            file_deps = deps if name in INSTALL_SCRIPTS else []
+            data = fill((ROOT / "scripts" / name).read_bytes(), app, file_deps)
             (args.out / name).write_bytes(data)
             written.append(str(args.out / name))
-            if name == "install.ps1":
-                (args.out / IEX_COPY).write_bytes(strip_bom(data))
-                written.append(str(args.out / IEX_COPY))
+            if name in IEX_COPIES:
+                (args.out / IEX_COPIES[name]).write_bytes(strip_bom(data))
+                written.append(str(args.out / IEX_COPIES[name]))
     except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
         print(f"설치 스크립트 판 채우기 실패: {exc}", file=sys.stderr)
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

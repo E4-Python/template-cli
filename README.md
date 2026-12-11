@@ -6,7 +6,8 @@ e4cli(`E4-Python/cli-base`) 기반 배포용 CLI 프로그램 저장소를 만�
 
 - CLI 공통 틀: `-v` 판 출력, 종료 코드(0·1·2·130), 로그 옵션, 질문에 따라 설정 찾기·`init`·service/background·`--health-check`
 - 배포: Cython wheel(Windows·manylinux) 개발판 자동·정식판 수동 릴리스, 공개 배포 저장소(`<이름>-dist`) 복사, 설치 스크립트
-  (`install.sh`·`install.ps1`, SHA256SUMS 대조), 선택으로 컨테이너 이미지(GHCR)
+  (`install.sh`·`install.ps1`, SHA256SUMS 대조), 인터넷 없는 PC 용 오프라인 설치 묶음 zip(`download.sh`·`download.ps1`,
+  설치 래퍼 `install-offline.*`), 선택으로 컨테이너 이미지(GHCR)
 - 저장소 규칙: main 직접 push 차단 hook, PR 제목 검사, 개발판 정리, AGENTS.md
 
 ## 사용

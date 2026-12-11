@@ -27,9 +27,11 @@
       post_install: bash scripts/ci_post_install.sh
 {%- endmacro %}
 {%- macro release_dist() %}
-      # 판을 채운 설치 스크립트{% if has_config %}와 예시 설정{% endif %}을 Release 에 첨부. 배포 저장소 main 전용 첨부 둘(BOM 을 뗀 install-iex.ps1, dist-README.md)도 함께
+      # 판을 채운 설치 스크립트{% if has_config %}와 예시 설정{% endif %}을 Release 에 첨부. 오프라인 묶음 만들기(download 셋)·설치 래퍼 둘도 함께(정식판만).
+      # 배포 저장소 main 전용 첨부(BOM 을 뗀 install-iex.ps1·download-iex.ps1, dist-README.md)도 함께
       prepare_assets: |
         python scripts/fill_install_tags.py --out "$ASSET_DIR" --tag "$RELEASE_TAG"
+        cp scripts/download.py scripts/install-offline.sh scripts/install-offline.ps1 "$ASSET_DIR"/
 {%- if has_config %}
         cp src/{{ package_name }}/config.example.yaml "$ASSET_DIR"/
 {%- endif %}
@@ -38,6 +40,12 @@
         assets/install.sh
         assets/install.ps1
         assets/install-iex.ps1
+        assets/download.sh
+        assets/download.ps1
+        assets/download-iex.ps1
+        assets/download.py
+        assets/install-offline.sh
+        assets/install-offline.ps1
 {%- if has_config %}
         assets/config.example.yaml
 {%- endif %}
@@ -49,12 +57,18 @@
         {{ app_name | replace('-', '_') }}-*-manylinux*_x86_64.whl
         install.sh
         install.ps1
+        download.sh
+        download.ps1
+        download.py
+        install-offline.sh
+        install-offline.ps1
 {%- if has_config %}
         config.example.yaml
 {%- endif %}
       # 배포 저장소 main 에 둘 첨부(staging 에 한 커밋 → smoke 성공 뒤 main 승격). dist_expect 밖 둘은 브랜치 전용(배포 Release 에는 안 올림)
-      #  - install-iex.ps1=install.ps1: PS 5.1 irm | iex 는 BOM 문자를 첫 줄 명령으로 읽어 main 에는 BOM 없는 사본
-      dist_branch_files: install.sh install-iex.ps1=install.ps1{% if has_config %} config.example.yaml{% endif %} dist-README.md=README.md
+      #  - install-iex.ps1=install.ps1·download-iex.ps1=download.ps1: PS 5.1 irm | iex 는 BOM 문자를 첫 줄 명령으로 읽어 main 에는 BOM 없는 사본
+      #  - download.py·install-offline.* 는 Release 에만 둠(download.sh 가 같은 태그 Release 에서 받음)
+      dist_branch_files: install.sh install-iex.ps1=install.ps1 download.sh download-iex.ps1=download.ps1{% if has_config %} config.example.yaml{% endif %} dist-README.md=README.md
       # 배포 저장소 staging 에서 토큰 없이 한 줄 설치(Linux·Windows 러너). 성공해야 main 으로 승격
       #  - DIST_STAGING_URL = raw/<staging 커밋 sha>(사용자 주소 raw/main 과 같은 경로): curl | bash, irm | iex(PS 5.1·pwsh)
       #  - DIST_TAG_URL = 그 태그의 Release 다운로드 폴더(판 고정 설치): curl | bash, iwr → -File 한 번
@@ -97,6 +111,11 @@
             "$ps" -NoProfile -Command 'iwr "$env:DIST_TAG_URL/install.ps1" -OutFile $env:TEMP\{{ app_name }}-install.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-install.ps1 }'
             check_exe .exe
           done
+          # 오프라인 묶음 만들기 한 줄(확인 모드: uv 준비·같은 태그 download.py 받기·Release 파일 구성 확인까지, 받기 없음)
+          if [ -n "$staging" ]; then
+            powershell -NoProfile -Command '$env:OFFLINE_CHECK = "1"; irm "$env:DIST_STAGING_URL/download.ps1" | iex'
+          fi
+          powershell -NoProfile -Command '$env:OFFLINE_CHECK = "1"; iwr "$env:DIST_TAG_URL/download.ps1" -OutFile $env:TEMP\{{ app_name }}-download.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-download.ps1 }'
         else
           if [ -n "$staging" ]; then
             curl -fsSL "$staging/install.sh" | bash
@@ -105,8 +124,13 @@
           fi
           curl -fsSL "$DIST_TAG_URL/install.sh" | bash
           check_exe ""
+          # 오프라인 묶음 만들기 한 줄(확인 모드: uv 준비·같은 태그 download.py 받기·Release 파일 구성 확인까지, 받기 없음)
+          if [ -n "$staging" ]; then
+            curl -fsSL "$staging/download.sh" | bash -s -- --check
+          fi
+          curl -fsSL "$DIST_TAG_URL/download.sh" | bash -s -- --check
         fi
-      release_notes: Cython 확장 모듈 wheel(Python 3.15, Windows·Linux)과 설치 스크립트{% if has_config %}·예시 설정{% endif %}. 같은 파일이 공개 배포 저장소 {{ dist_repo }} 에도 복사됨(의존 wheel 은 설치 스크립트가 공개 {{ dist_repos | join('·') }} 에서 받음). 설치는 배포 저장소 README 의 한 줄 설치 참고
+      release_notes: Cython 확장 모듈 wheel(Python 3.15, Windows·Linux)과 설치 스크립트{% if has_config %}·예시 설정{% endif %}. 같은 파일이 공개 배포 저장소 {{ dist_repo }} 에도 복사됨(의존 wheel 은 설치 스크립트가 공개 {{ dist_repos | join('·') }} 에서 받음). 설치는 배포 저장소 README 의 한 줄 설치 참고, 인터넷 없는 PC 용 묶음은 download.sh·download.ps1 로 만듦(docs/setup.md "오프라인 설치")
 {%- endmacro -%}
 # 릴리스 입구. 판은 저장소에 적지 않고 커밋 기록(vX.Y.Z 태그 + Conventional Commits)으로 계산한다.
 #  - main push: 개발판 wheel 을 프리릴리스 `X.Y.Z.devN-g<sha>` 로{% if has_docker %}, 이미지를 GHCR `<label>`·`edge` 로{% endif %} 올리고 오래된 개발판을 정리

@@ -1,0 +1,690 @@
+{%- set env_prefix = app_name | upper | replace('-', '_') -%}
+"""scripts/download.py(오프라인 묶음 만들기) 시험: 받기·uv 호출을 가짜로 바꿔 네트워크 없이 확인.
+
+설치본 시험(tests 만 복사)에서는 scripts 가 없어 건너뜀.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import sys
+import tarfile
+import urllib.error
+import zipfile
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+pytestmark = pytest.mark.skipif(
+    not (SCRIPTS / "download.py").is_file(),
+    reason="scripts 폴더 없음(설치본 시험)",
+)
+
+APP_ENV = "{{ env_prefix }}_DIST_URL"
+APP_WHEEL = "{{ app_name | replace('-', '_') }}"
+# 의존 dist wheel(설치 스크립트 DIST_DEPS 순서): (wheel 이름, 배포 저장소, 태그)
+DEPS = [
+{%- for d in dist_deps %}
+    ("{{ d.name | replace('-', '_') }}", "{{ d.repo }}-dist", "{{ d.tag }}"),
+{%- endfor %}
+]
+TAG = "v1.0.0"
+FAKE = "https://fake.test"
+PBS_HOST = "https://releases.astral.sh/github/python-build-standalone/releases/download"
+RELEASE = "20261201"
+LINUX_TAGS = "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64"
+THIRD_LINUX = "yamlx-6.0.4-cp315-cp315-manylinux_2_28_x86_64.whl"
+THIRD_WINDOWS = "yamlx-6.0.4-cp315-cp315-win_amd64.whl"
+TORCH_URL = "https://download-r2.pytorch.org/whl/cpu/torchx-2.15.0%2Bcpu-cp315-cp315-win_amd64.whl"
+
+
+def _load(name: str) -> ModuleType:
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location(f"offline_{name}", SCRIPTS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def dl() -> ModuleType:
+    return _load("download")
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _wheel_name(wheel: str, osname: str) -> str:
+    if osname == "windows":
+        return f"{wheel}-1.0.0-cp315-cp315-win_amd64.whl"
+    return f"{wheel}-1.0.0-cp315-cp315-{LINUX_TAGS}.whl"
+
+
+def _tar_gz(member: str, data: bytes) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(member)
+        info.size = len(data)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _zip_bytes(member: str, data: bytes) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(member, data)
+    return buf.getvalue()
+
+
+class World:
+    """가짜 Release·uv·Python·PyPI. url → 바이트, 요청 기록."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.requests: list[str] = []
+        self.pythons: list[dict[str, Any]] = []
+        self.third: dict[str, list[tuple[str, bytes]]] = {}  # OS -> (url, 내용)
+        self.compile_calls: list[dict[str, Any]] = []
+        self.install_sh = ""
+        self.sums_app: dict[str, bytes] = {}
+
+    def put(self, url: str, data: bytes) -> None:
+        self.files[url] = data
+
+    def open(self, url: str) -> io.BytesIO:
+        self.requests.append(url)
+        if url not in self.files:
+            raise urllib.error.HTTPError(url, 404, "없음", None, None)  # type: ignore[arg-type]
+        return io.BytesIO(self.files[url])
+
+
+def _sums(files: dict[str, bytes]) -> bytes:
+    return "".join(f"{_sha(data)}  {name}\n" for name, data in files.items()).encode()
+
+
+@pytest.fixture
+def world(dl: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> World:
+    w = World()
+    monkeypatch.setattr(dl, "open_url", w.open)
+    monkeypatch.setattr(dl, "_sleep", lambda seconds: None)
+    monkeypatch.setenv(APP_ENV, f"{FAKE}/app")
+    for wheel, _repo, _tag in DEPS:
+        monkeypatch.setenv(f"{wheel.upper()}_DIST_URL", f"{FAKE}/{wheel}")
+    monkeypatch.delenv("OFFLINE_OS", raising=False)
+    monkeypatch.delenv("OFFLINE_CHECK", raising=False)
+
+    # 앱 dist Release: wheel·설치 스크립트·래퍼(install.sh 에 DIST_DEPS)
+    deps_lines = "\n".join(f"{wheel} {repo} {tag}" for wheel, repo, tag in DEPS)
+    w.install_sh = f'#!/usr/bin/env sh\nAPP_TAG="{TAG}"\nDIST_DEPS="{deps_lines}"\n'
+    app_files: dict[str, bytes] = {
+        "install.sh": w.install_sh.encode(),
+        "install.ps1": b"\xef\xbb\xbf# install\n",
+        "install-offline.sh": b"#!/bin/sh\necho offline\n",
+        "install-offline.ps1": b"\xef\xbb\xbf# offline\n",
+    }
+    for osname in ("linux", "windows"):
+        app_files[_wheel_name(APP_WHEEL, osname)] = f"app-{osname}".encode()
+    w.sums_app = app_files
+    for name, data in app_files.items():
+        w.put(f"{FAKE}/app/{TAG}/{name}", data)
+    w.put(f"{FAKE}/app/{TAG}/SHA256SUMS", _sums(app_files))
+    for wheel, _repo, tag in DEPS:
+        dep_files = {_wheel_name(wheel, o): f"{wheel}-{o}".encode() for o in ("linux", "windows")}
+        for name, data in dep_files.items():
+            w.put(f"{FAKE}/{wheel}/{tag}/{name}", data)
+        w.put(f"{FAKE}/{wheel}/{tag}/SHA256SUMS", _sums(dep_files))
+
+    # uv
+    for asset, blob in (
+        (
+            "uv-x86_64-unknown-linux-gnu.tar.gz",
+            _tar_gz("uv-x86_64-unknown-linux-gnu/uv", b"UV-LINUX"),
+        ),
+        ("uv-x86_64-pc-windows-msvc.zip", _zip_bytes("uv.exe", b"UV-WIN")),
+    ):
+        url = f"{dl.UV_RELEASE_URL}/0.13.13/{asset}"
+        w.put(url, blob)
+        w.put(f"{url}.sha256", f"{_sha(blob)}  {asset}\n".encode())
+
+    # Python(%2B 이름으로 받고 SHA256SUMS 에는 + 이름)
+    pbs_files: dict[str, bytes] = {}
+    for osname, triple, libc in (
+        ("linux", "x86_64-unknown-linux-gnu", "gnu"),
+        ("windows", "x86_64-pc-windows-msvc", "none"),
+    ):
+        name = f"cpython-3.15.2+{RELEASE}-{triple}-install_only_stripped.tar.gz"
+        blob = f"py-{osname}".encode()
+        pbs_files[name] = blob
+        url = f"{PBS_HOST}/{RELEASE}/{name.replace('+', '%2B')}"
+        w.put(url, blob)
+        w.pythons.append(
+            {
+                "version": "3.15.2",
+                "implementation": "cpython",
+                "variant": "default",
+                "arch": "x86_64",
+                "os": osname,
+                "libc": libc,
+                "url": url,
+            }
+        )
+    w.put(f"{PBS_HOST}/{RELEASE}/SHA256SUMS", _sums(pbs_files))
+
+    # 제3자 wheel
+    py_linux = ("https://files.pythonhosted.org/packages/aa/bb/" + THIRD_LINUX, b"yaml-linux")
+    py_win = ("https://files.pythonhosted.org/packages/aa/bb/" + THIRD_WINDOWS, b"yaml-win")
+    torch = (TORCH_URL, b"torch-win")
+    w.third = {"linux": [py_linux], "windows": [py_win, torch]}
+    for pairs in w.third.values():
+        for url, blob in pairs:
+            w.put(url, blob)
+
+    def fake_compile(
+        uv: Path, target: Any, requirements: Path, overrides: Path | None, workdir: Path
+    ):
+        lines = requirements.read_text(encoding="utf-8").splitlines()
+        w.compile_calls.append(
+            {"os": target.os_name, "requirements": lines, "overrides": overrides}
+        )
+        packages: list[dict[str, Any]] = [
+            {"name": Path(line).name.split("-")[0], "archive": {"path": line}} for line in lines
+        ]
+        for url, blob in w.third[target.os_name]:
+            wheels = [{"url": url, "hashes": {"sha256": _sha(blob)}}]
+            packages.append({"name": "third", "wheels": wheels})
+        return {"packages": packages}
+
+    monkeypatch.setattr(dl, "local_uv", lambda: Path("/fake/uv"))
+    monkeypatch.setattr(dl, "uv_version", lambda uv: "0.13.13")
+    monkeypatch.setattr(dl, "list_pythons", lambda uv: w.pythons)
+    monkeypatch.setattr(dl, "compile_pylock", fake_compile)
+    return w
+
+
+def _run(dl: ModuleType, tmp_path: Path, *args: str) -> tuple[int, dict[str, Any]]:
+    out = tmp_path / "out"
+    cache = tmp_path / "cache"
+    import contextlib
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = dl.main(["--tag", TAG, "--out", str(out), "--cache-dir", str(cache), "-j", "2", *args])
+    return rc, json.loads(buf.getvalue())
+
+
+def _zip_names(path: Path) -> set[str]:
+    with zipfile.ZipFile(path) as zf:
+        return {i.filename for i in zf.infolist()}
+
+
+# ---------------------------------------------------------------- 해석
+
+
+def test_dist_deps_are_read_from_install_script(dl: ModuleType) -> None:
+    """받은 install.sh 의 DIST_DEPS 를 읽음(실제 스크립트에 태그를 채워 확인)."""
+    text = (SCRIPTS / "install.sh").read_text(encoding="utf-8").replace("__APP_TAG__", TAG)
+    for wheel, _repo, _tag in DEPS:
+        text = text.replace(f"__TAG_{wheel.replace('_', '-')}__", "v9.9.9")
+    deps = dl.parse_dist_deps(text)
+    assert [(d.wheel, d.repo) for d in deps] == [(w, r) for w, r, _t in DEPS]
+    assert all(d.tag == "v9.9.9" for d in deps)
+
+
+@pytest.mark.parametrize("body", ['DIST_DEPS="a b"', 'DIST_DEPS="a b __TAG_a__"', "no deps here"])
+def test_parse_dist_deps_rejects_bad_input(dl: ModuleType, body: str) -> None:
+    with pytest.raises(dl.BundleError):
+        dl.parse_dist_deps(body)
+
+
+def test_tag_must_be_release_form(dl: ModuleType, tmp_path: Path) -> None:
+    for tag in ("0.6.3.dev5-g1a2b3c4", "v1.0", "latest"):
+        with pytest.raises(SystemExit) as exc:
+            dl.main(["--tag", tag, "--out", str(tmp_path)])
+        assert exc.value.code == 2
+
+
+def test_invalid_offline_os_env_is_usage_error(
+    dl: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OFFLINE_OS", "macos")
+    with pytest.raises(SystemExit) as exc:
+        dl.main(["--tag", TAG, "--out", str(tmp_path)])
+    assert exc.value.code == 2
+
+
+# ---------------------------------------------------------------- 묶음
+
+
+@pytest.mark.parametrize(
+    ("os_arg", "expected"),
+    [("linux", ["linux"]), ("windows", ["windows"]), ("all", ["linux", "windows"])],
+)
+def test_os_choice_decides_zip_count_and_names(
+    dl: ModuleType, world: World, tmp_path: Path, os_arg: str, expected: list[str]
+) -> None:
+    rc, result = _run(dl, tmp_path, "--os", os_arg)
+    assert rc == 0
+    assert [z["os"] for z in result["zips"]] == expected
+    names = sorted(p.name for p in (tmp_path / "out").glob("*.zip"))
+    assert names == sorted(f"{{ app_name }}-offline-{TAG}-{o}.zip" for o in expected)
+    assert not list((tmp_path / "out").glob(".stage-*"))
+
+
+def test_offline_os_env_selects_os(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OFFLINE_OS", "windows")
+    rc, result = _run(dl, tmp_path)
+    assert rc == 0
+    assert [z["os"] for z in result["zips"]] == ["windows"]
+
+
+def test_default_os_is_all(dl: ModuleType, world: World, tmp_path: Path) -> None:
+    rc, result = _run(dl, tmp_path)
+    assert rc == 0
+    assert len(result["zips"]) == 2
+
+
+def test_linux_zip_layout_permissions_and_sums(
+    dl: ModuleType, world: World, tmp_path: Path
+) -> None:
+    rc, result = _run(dl, tmp_path, "--os", "linux")
+    assert rc == 0
+    zip_path = Path(result["zips"][0]["zip"])
+    root = zip_path.stem
+    names = _zip_names(zip_path)
+    app = _wheel_name(APP_WHEEL, "linux")
+    expected = {
+        f"{root}/install.sh",
+        f"{root}/install-offline.sh",
+        f"{root}/{app}",
+        f"{root}/uv/uv",
+        f"{root}/python/{RELEASE}/cpython-3.15.2+{RELEASE}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        f"{root}/wheels/{THIRD_LINUX}",
+        f"{root}/SHA256SUMS",
+    }
+    for wheel, _repo, _tag in DEPS:
+        expected.add(f"{root}/{_wheel_name(wheel, 'linux')}")
+    assert names == expected
+    assert f"{root}/install.ps1" not in names
+    with zipfile.ZipFile(zip_path) as zf:
+        modes = {i.filename: (i.external_attr >> 16) & 0o777 for i in zf.infolist()}
+        assert modes[f"{root}/uv/uv"] == 0o755
+        assert modes[f"{root}/install.sh"] == 0o755
+        assert modes[f"{root}/install-offline.sh"] == 0o755
+        assert modes[f"{root}/{app}"] == 0o644
+        # 묶음 안 SHA256SUMS 가 풀린 파일 내용과 맞음
+        listed = dict(
+            line.split("  ", 1)[::-1]
+            for line in zf.read(f"{root}/SHA256SUMS").decode().splitlines()
+        )
+        assert set(listed) == {n.removeprefix(f"{root}/") for n in names} - {"SHA256SUMS"}
+        for rel, digest in listed.items():
+            assert _sha(zf.read(f"{root}/{rel}")) == digest
+        assert zf.read(f"{root}/uv/uv") == b"UV-LINUX"
+    side = Path(f"{zip_path}.sha256")
+    assert side.read_text(encoding="utf-8") == f"{_sha(zip_path.read_bytes())}  {zip_path.name}\n"
+
+
+def test_windows_zip_has_ps1_files_and_decoded_torch_name(
+    dl: ModuleType, world: World, tmp_path: Path
+) -> None:
+    rc, result = _run(dl, tmp_path, "--os", "windows")
+    assert rc == 0
+    zip_path = Path(result["zips"][0]["zip"])
+    root = zip_path.stem
+    names = _zip_names(zip_path)
+    assert f"{root}/install.ps1" in names and f"{root}/install-offline.ps1" in names
+    assert f"{root}/uv/uv.exe" in names
+    assert f"{root}/install.sh" not in names
+    # 제3자 wheel 이름은 URL 디코딩(%2B → +)
+    assert f"{root}/wheels/torchx-2.15.0+cpu-cp315-cp315-win_amd64.whl" in names
+    assert (
+        f"{root}/python/{RELEASE}/cpython-3.15.2+{RELEASE}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+        in names
+    )
+    with zipfile.ZipFile(zip_path) as zf:
+        assert zf.read(f"{root}/install-offline.ps1").startswith(b"\xef\xbb\xbf")
+
+
+def test_compile_gets_dist_wheel_paths_and_overrides(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dl, "OVERRIDES", "opencv-python ; sys_platform == 'never'")
+    rc, result = _run(dl, tmp_path, "--os", "linux")
+    assert rc == 0
+    call = world.compile_calls[0]
+    assert len(call["requirements"]) == 1 + len(DEPS)
+    assert all(line.endswith(".whl") and Path(line).is_absolute() for line in call["requirements"])
+    assert call["overrides"] is not None
+    zip_path = Path(result["zips"][0]["zip"])
+    with zipfile.ZipFile(zip_path) as zf:
+        text = zf.read(f"{zip_path.stem}/overrides.txt").decode()
+    assert text == "opencv-python ; sys_platform == 'never'\n"
+
+
+def test_no_overrides_file_by_default(dl: ModuleType, world: World, tmp_path: Path) -> None:
+    rc, result = _run(dl, tmp_path, "--os", "linux")
+    assert rc == 0
+    assert world.compile_calls[0]["overrides"] is None
+    zip_path = Path(result["zips"][0]["zip"])
+    assert not any(n.endswith("overrides.txt") for n in _zip_names(zip_path))
+
+
+# ---------------------------------------------------------------- 실패 처리
+
+
+def test_sha_mismatch_fails_and_removes_part_and_cache(
+    dl: ModuleType, world: World, tmp_path: Path
+) -> None:
+    bad_url = f"{FAKE}/app/{TAG}/{_wheel_name(APP_WHEEL, 'linux')}"
+    world.put(bad_url, b"tampered")
+    rc, result = _run(dl, tmp_path, "--os", "linux")
+    assert rc == 1 and result["ok"] is False
+    assert "sha256 불일치" in result["error"]
+    cache = tmp_path / "cache"
+    assert not list(cache.rglob("*.part"))
+    assert not list(cache.rglob(_wheel_name(APP_WHEEL, "linux")))
+    assert not list((tmp_path / "out").glob("*.zip*"))
+
+
+def test_half_written_zip_is_removed(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def half(zip_path: Path, root: str, entries: list) -> None:
+        zip_path.write_bytes(b"PK half")
+        raise dl.BundleError("중간 실패")
+
+    monkeypatch.setattr(dl, "write_zip", half)
+    rc, _result = _run(dl, tmp_path, "--os", "linux")
+    assert rc == 1
+    out = tmp_path / "out"
+    assert not list(out.glob("*.zip*"))
+    assert not list(out.glob(".stage-*"))
+
+
+def test_download_failure_exits_one_without_zip(
+    dl: ModuleType, world: World, tmp_path: Path
+) -> None:
+    del world.files[TORCH_URL]
+    rc, result = _run(dl, tmp_path, "--os", "windows")
+    assert rc == 1
+    assert "torchx" in result["error"] or TORCH_URL in result["error"]
+    assert not list((tmp_path / "out").glob("*.zip*"))
+
+
+@pytest.mark.parametrize("which", ["dep", "app"])
+def test_wheels_dir_rejects_dist_or_app_names(
+    dl: ModuleType, world: World, tmp_path: Path, which: str
+) -> None:
+    bad = DEPS[0][0] if which == "dep" else APP_WHEEL
+    url = f"https://files.pythonhosted.org/packages/xx/{bad}-9.9.9-cp315-cp315-win_amd64.whl"
+    world.put(url, b"imposter")
+    world.third["linux"].append((url, b"imposter"))
+    rc, result = _run(dl, tmp_path, "--os", "linux")
+    assert rc == 1
+    assert "동명 패키지" in result["error"]
+
+
+def test_check_wheels_dir_normalizes_names(dl: ModuleType) -> None:
+    with pytest.raises(dl.BundleError):
+        dl.check_wheels_dir(["My.Pkg-1.0-py3-none-any.whl"], ["my_pkg"])
+    dl.check_wheels_dir(["other-1.0-py3-none-any.whl"], ["my_pkg"])
+
+
+def test_disallowed_host_and_missing_hash_fail(dl: ModuleType) -> None:
+    good = {
+        "url": "https://files.pythonhosted.org/p/a-1-py3-none-any.whl",
+        "hashes": {"sha256": "a" * 64},
+    }
+    assert dl.wheel_source("a", good).name == "a-1-py3-none-any.whl"
+    with pytest.raises(dl.BundleError, match="허용 호스트"):
+        dl.wheel_source("a", {**good, "url": "https://evil.example/a-1-py3-none-any.whl"})
+    with pytest.raises(dl.BundleError, match="허용 호스트"):
+        dl.wheel_source("a", {**good, "url": "http://files.pythonhosted.org/a-1-py3-none-any.whl"})
+    with pytest.raises(dl.BundleError, match="sha256"):
+        dl.wheel_source("a", {**good, "hashes": {}})
+    with pytest.raises(dl.BundleError, match="파일 이름"):
+        dl.wheel_source("a", {**good, "url": "https://files.pythonhosted.org/p/a%2Fb.whl"})
+
+
+def test_lock_wheels_skips_local_paths_and_rejects_sdist(dl: ModuleType) -> None:
+    lock = {"packages": [{"name": "app", "archive": {"path": "/x/app.whl"}}]}
+    assert dl.lock_wheels(lock) == []
+    with pytest.raises(dl.BundleError, match="wheel 없음"):
+        dl.lock_wheels({"packages": [{"name": "src", "sdist": {"url": "x"}}]})
+
+
+# ---------------------------------------------------------------- 캐시·재시도
+
+
+def test_second_run_downloads_nothing(dl: ModuleType, world: World, tmp_path: Path) -> None:
+    rc, first = _run(dl, tmp_path, "--os", "all")
+    assert rc == 0 and first["downloaded"] > 0
+    world.requests.clear()
+    rc, second = _run(dl, tmp_path, "--os", "all")
+    assert rc == 0
+    assert second["downloaded"] == 0 and second["reused"] > 0
+    # 작은 SHA256SUMS·설치 스크립트·uv .sha256 만 다시 받고 wheel·압축은 받지 않음
+    assert not [u for u in world.requests if u.endswith((".whl", ".tar.gz", ".zip"))]
+
+
+def test_corrupted_cache_is_deleted_and_downloaded_again(
+    dl: ModuleType, world: World, tmp_path: Path
+) -> None:
+    rc, _ = _run(dl, tmp_path, "--os", "linux")
+    assert rc == 0
+    cached = next((tmp_path / "cache").rglob(THIRD_LINUX))
+    cached.write_bytes(b"broken")
+    rc, second = _run(dl, tmp_path, "--os", "linux")
+    assert rc == 0
+    assert second["downloaded"] == 1
+    assert cached.read_bytes() == b"yaml-linux"
+
+
+def test_transient_errors_are_retried_three_times(
+    dl: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = {"n": 0}
+
+    def flaky(url: str) -> io.BytesIO:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise urllib.error.URLError("일시 오류")
+        return io.BytesIO(b"data")
+
+    monkeypatch.setattr(dl, "open_url", flaky)
+    monkeypatch.setattr(dl, "_sleep", lambda seconds: None)
+    assert dl.fetch_bytes("https://x.test/a") == b"data"
+    assert calls["n"] == 3
+
+
+def test_not_found_is_not_retried_and_fails_after_three_transient(
+    dl: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def not_found(url: str) -> io.BytesIO:
+        calls.append(url)
+        raise urllib.error.HTTPError(url, 404, "없음", None, None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(dl, "open_url", not_found)
+    monkeypatch.setattr(dl, "_sleep", lambda seconds: None)
+    with pytest.raises(dl.BundleError):
+        dl.fetch_bytes("https://x.test/a")
+    assert len(calls) == 1
+
+    calls.clear()
+
+    def down(url: str) -> io.BytesIO:
+        calls.append(url)
+        raise urllib.error.URLError("연결 실패")
+
+    monkeypatch.setattr(dl, "open_url", down)
+    with pytest.raises(dl.BundleError):
+        dl.fetch_bytes("https://x.test/a")
+    assert len(calls) == 3
+
+
+def test_open_url_sends_custom_user_agent(dl: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """releases.astral.sh 는 기본 Python-urllib 사용자 에이전트를 403 으로 거부함."""
+    seen: list[Any] = []
+    monkeypatch.setattr(dl.urllib.request, "urlopen", lambda req, timeout: seen.append(req))
+    dl.open_url("https://x.test/a")
+    assert seen[0].get_header("User-agent") == dl.USER_AGENT
+    assert "urllib" not in dl.USER_AGENT
+
+
+# ---------------------------------------------------------------- 확인 모드
+
+
+def test_check_mode_downloads_no_wheels(dl: ModuleType, world: World, tmp_path: Path) -> None:
+    rc, result = _run(dl, tmp_path, "--check")
+    assert rc == 0 and result["check"] is True
+    assert not [u for u in world.requests if u.endswith((".whl", ".tar.gz", ".zip"))]
+    assert not (tmp_path / "out").exists() or not list((tmp_path / "out").glob("*.zip"))
+
+
+def test_check_mode_env_flag(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OFFLINE_CHECK", "1")
+    rc, result = _run(dl, tmp_path)
+    assert rc == 0 and result["check"] is True
+
+
+@pytest.mark.parametrize("missing", ["install-offline.sh", "install.ps1", "wheel"])
+def test_check_mode_catches_missing_release_file(
+    dl: ModuleType, world: World, tmp_path: Path, missing: str
+) -> None:
+    name = _wheel_name(APP_WHEEL, "linux") if missing == "wheel" else missing
+    kept = {n: d for n, d in world.sums_app.items() if n != name}
+    world.put(f"{FAKE}/app/{TAG}/SHA256SUMS", _sums(kept))
+    rc, result = _run(dl, tmp_path, "--check")
+    assert rc == 1
+    assert "SHA256SUMS" in result["error"]
+
+
+# ---------------------------------------------------------------- Python·uv 고르기
+
+
+def _py(version: str, os_name: str = "linux", **extra: Any) -> dict[str, Any]:
+    base = {
+        "version": version,
+        "implementation": "cpython",
+        "variant": "default",
+        "arch": "x86_64",
+        "os": os_name,
+        "libc": "gnu" if os_name == "linux" else "none",
+        "url": f"{PBS_HOST}/{RELEASE}/cpython-{version}%2B{RELEASE}-x.tar.gz",
+    }
+    return {**base, **extra}
+
+
+def test_pick_python_takes_highest_stable_patch(dl: ModuleType) -> None:
+    entries = [
+        _py("3.15.0"),
+        _py("3.15.2"),
+        _py("3.15.1"),
+        _py("3.15.3b1"),
+        _py("3.15.9", variant="freethreaded"),
+        _py("3.15.8", arch="aarch64"),
+        _py("3.15.7", implementation="pypy"),
+        _py("3.15.6", libc="musl"),
+        _py("3.14.9"),
+        _py("3.15.5", "windows"),
+    ]
+    assert dl.pick_python(entries, dl.TARGETS["linux"])["version"] == "3.15.2"
+    assert dl.pick_python(entries, dl.TARGETS["windows"])["version"] == "3.15.5"
+
+
+def test_pick_python_without_stable_315_suggests_uv_update(dl: ModuleType) -> None:
+    with pytest.raises(dl.BundleError, match="uv self update"):
+        dl.pick_python([_py("3.15.0b2")], dl.TARGETS["linux"])
+
+
+def test_python_source_decodes_plus_and_uses_release_folder(dl: ModuleType, world: World) -> None:
+    entry = world.pythons[0]
+    src = dl.python_source(entry, {})
+    assert (
+        src.name
+        == f"cpython-3.15.2+{RELEASE}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+    )
+    assert src.folder == f"python/{RELEASE}"
+    assert "%2B" in src.url  # 받는 주소는 원본 그대로
+    assert src.sha256 == _sha(b"py-linux")
+
+
+# ---------------------------------------------------------------- 단일 파일 동작 동일성
+
+
+def test_pick_sum_matches_fetch_dist_wheels(dl: ModuleType) -> None:
+    """내장 pick_sum 이 fetch_dist_wheels.py 와 같은 결과·같은 오류 종류."""
+    fw = _load("fetch_dist_wheels")
+    star = f"{'c' * 64} *x-1-cp315-cp315-win_amd64.whl\n"
+    cases = [
+        (
+            f"{'a' * 64}  x-1-cp315-cp315-win_amd64.whl\n{'b' * 64}  y.whl\n",
+            "x-*-cp315-cp315-win_amd64.whl",
+        ),
+        (star, "x-*-win_amd64.whl"),
+        ("", "x-*.whl"),
+        (f"{'a' * 64}  x-1.whl\n{'b' * 64}  x-2.whl\n", "x-*.whl"),
+        (f"{'z' * 64}  x-1.whl\n", "x-*.whl"),
+        (f"{'a' * 64}  dir/x-1.whl\n", "*x-1.whl"),
+    ]
+    for text, pattern in cases:
+        try:
+            expected: Any = fw.pick_sum(text, pattern)
+        except (ValueError, LookupError) as exc:
+            expected = type(exc)
+        try:
+            got: Any = dl.pick_sum(text, pattern)
+        except (ValueError, LookupError) as exc:
+            got = type(exc)
+        assert got == expected, (text, pattern)
+
+
+def test_platform_patterns_match_dist_deps(dl: ModuleType) -> None:
+    dd = _load("dist_deps")
+    assert dl.PLATFORM_SUFFIXES == dd.PLATFORM_SUFFIXES
+
+
+# ---------------------------------------------------------------- fill_install_tags
+
+
+def test_fill_install_tags_fills_download_scripts(tmp_path: Path) -> None:
+    ft = _load("fill_install_tags")
+    assert ft.main(["--out", str(tmp_path), "--tag", "v9.9.9"]) == 0
+    for name in ("download.sh", "download.ps1", "download-iex.ps1"):
+        data = (tmp_path / name).read_bytes()
+        assert b"__APP_TAG__" not in data and b"v9.9.9" in data, name
+    ps1 = (tmp_path / "download.ps1").read_bytes()
+    iex = (tmp_path / "download-iex.ps1").read_bytes()
+    assert ps1.startswith(b"\xef\xbb\xbf")
+    assert not iex.startswith(b"\xef\xbb\xbf")
+    assert b"\xef\xbb\xbf" + iex == ps1
+
+
+def test_download_scripts_need_only_app_placeholder(tmp_path: Path) -> None:
+    """download 는 의존 자리표시가 없고 판 태그 자리표시만 있음."""
+    for name in ("download.sh", "download.ps1"):
+        data = (SCRIPTS / name).read_bytes()
+        assert b"__APP_TAG__" in data
+        assert b"__TAG_" not in data
+
+
+def test_download_ps1_starts_with_bom() -> None:
+    assert (SCRIPTS / "download.ps1").read_bytes().startswith(b"\xef\xbb\xbf")
+    assert (SCRIPTS / "install-offline.ps1").read_bytes().startswith(b"\xef\xbb\xbf")

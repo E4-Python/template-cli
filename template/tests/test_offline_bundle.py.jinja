@@ -64,6 +64,7 @@ def dl() -> ModuleType:
     mod.COMPILE_EXTRA_ARGS = []
     mod.OVERRIDES = ""
     mod.WINDOWS_VC_REDIST = False
+    mod.EXTRA_FILES = []
     return mod
 
 
@@ -428,6 +429,99 @@ def test_check_mode_probes_vc_redist_url(
     del world.files[dl.VC_REDIST_URL]
     rc, result = _run(dl, tmp_path, "--check")
     assert rc == 1 and "갱신 필요" in result["error"]
+
+
+EXTRA_URL = "https://data.test/model.bin"
+
+
+def _enable_extra(
+    dl: ModuleType, world: World, monkeypatch: pytest.MonkeyPatch, os_name: str = "all"
+) -> bytes:
+    blob = b"MODEL-WEIGHTS"
+    item = dl.ExtraFile(EXTRA_URL, _sha(blob), "models/model.bin", os_name)
+    monkeypatch.setattr(dl, "EXTRA_FILES", [item])
+    world.put(EXTRA_URL, blob)
+    return blob
+
+
+def test_extra_file_goes_under_data_in_every_zip_and_sums(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blob = _enable_extra(dl, world, monkeypatch)
+    rc, result = _run(dl, tmp_path)
+    assert rc == 0
+    for item in result["zips"]:
+        zip_path = Path(item["zip"])
+        root = zip_path.stem
+        with zipfile.ZipFile(zip_path) as zf:
+            assert zf.read(f"{root}/data/models/model.bin") == blob
+            assert "  data/models/model.bin" in zf.read(f"{root}/SHA256SUMS").decode()
+
+
+def test_extra_file_os_filter(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_extra(dl, world, monkeypatch, "windows")
+    rc, result = _run(dl, tmp_path)
+    assert rc == 0
+    for item in result["zips"]:
+        has = "data/models/model.bin" in {n.split("/", 1)[1] for n in _zip_names(Path(item["zip"]))}
+        assert has == (item["os"] == "windows")
+
+
+def test_no_data_dir_without_extra_files(dl: ModuleType, world: World, tmp_path: Path) -> None:
+    rc, result = _run(dl, tmp_path)
+    assert rc == 0
+    for item in result["zips"]:
+        assert not [n for n in _zip_names(Path(item["zip"])) if "/data/" in n]
+
+
+def test_extra_file_hash_mismatch_fails(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_extra(dl, world, monkeypatch)
+    world.put(EXTRA_URL, b"CHANGED")
+    rc, result = _run(dl, tmp_path, "--os", "linux")
+    assert rc == 1 and "model.bin" in result["error"] and "sha256 불일치" in result["error"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["../x", "/abs/x", "a/../x", "C:/x", "a\\b", "a//b", "", "./x", "a/", "d:x"],
+)
+def test_extra_file_path_is_validated(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    item = dl.ExtraFile(EXTRA_URL, _sha(b"x"), path, "all")
+    monkeypatch.setattr(dl, "EXTRA_FILES", [item])
+    rc, result = _run(dl, tmp_path)
+    assert rc == 1 and "path 오류" in result["error"]
+
+
+def test_extra_file_duplicate_path_and_bad_fields_rejected(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good = dl.ExtraFile(EXTRA_URL, _sha(b"x"), "m/a.bin", "all")
+    monkeypatch.setattr(dl, "EXTRA_FILES", [good, good])
+    rc, result = _run(dl, tmp_path)
+    assert rc == 1 and "중복" in result["error"]
+    monkeypatch.setattr(dl, "EXTRA_FILES", [dl.ExtraFile(EXTRA_URL, "ABC", "m/a.bin", "all")])
+    rc, result = _run(dl, tmp_path)
+    assert rc == 1 and "sha256 오류" in result["error"]
+    monkeypatch.setattr(dl, "EXTRA_FILES", [dl.ExtraFile(EXTRA_URL, _sha(b"x"), "m/a", "mac")])
+    rc, result = _run(dl, tmp_path)
+    assert rc == 1 and "os 오류" in result["error"]
+
+
+def test_check_mode_probes_extra_url(
+    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_extra(dl, world, monkeypatch)
+    rc, _ = _run(dl, tmp_path, "--check")
+    assert rc == 0 and EXTRA_URL in world.requests
+    del world.files[EXTRA_URL]
+    rc, result = _run(dl, tmp_path, "--check")
+    assert rc == 1 and "EXTRA_FILES" in result["error"]
 
 
 def test_compile_gets_dist_wheel_paths_and_overrides(

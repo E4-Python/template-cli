@@ -177,3 +177,13 @@ def test_windows_script_has_bom_free_markers_and_firewall_group(oc: ModuleType) 
     for marker in ("BLOCK_WEB", "BLOCK_UV", "RC_FIRST", "RC_FORCE", "PY_COUNT", "UV_HASH_2"):
         assert marker in oc.WINDOWS_SCRIPT, marker
     assert oc.FIREWALL_GROUP == "e4-offline-check"
+
+
+def test_data_ok_required_only_when_bundle_has_data(oc: ModuleType) -> None:
+    report = oc.parse_report(GOOD.replace("PY_COUNT=1\n", "PY_COUNT=1\nDATA_OK=1\n"))
+    assert report.codes["DATA_OK"] == "1"
+    assert oc.verify_report(report, want_extra=True, want_data=True) == []
+    assert oc.verify_report(oc.parse_report(GOOD), want_extra=True) == []
+    for text in (GOOD, GOOD.replace("PY_COUNT=1\n", "PY_COUNT=1\nDATA_OK=0\n")):
+        errors = oc.verify_report(oc.parse_report(text), want_extra=True, want_data=True)
+        assert any("DATA_OK" in e for e in errors), errors

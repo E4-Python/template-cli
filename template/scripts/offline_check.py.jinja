@@ -185,7 +185,9 @@ def section(output: str, start: str, end: str) -> str:
 
 def parse_report(output: str) -> Report:
     """표지 줄(`RC_*=`·`UV_HASH_*=`·`PY_COUNT=`·`BLOCK_*=`)과 구간 본문을 모음."""
-    codes = dict(re.findall(r"^((?:RC|UV_HASH|PY_COUNT|BLOCK)[A-Z_0-9]*)=(\S*)\s*$", output, re.M))
+    codes = dict(
+        re.findall(r"^((?:RC|UV_HASH|PY_COUNT|BLOCK|DATA)[A-Z_0-9]*)=(\S*)\s*$", output, re.M)
+    )
     return Report(
         first=section(output, "first install", "RC_FIRST"),
         second=section(output, "second install", "RC_SECOND"),
@@ -194,7 +196,7 @@ def parse_report(output: str) -> Report:
     )
 
 
-def verify_report(report: Report, want_extra: bool) -> list[str]:
+def verify_report(report: Report, want_extra: bool, want_data: bool = False) -> list[str]:
     """확인 항목별 실패 사유 목록(비면 통과)."""
     errors: list[str] = []
     codes = report.codes
@@ -223,6 +225,10 @@ def verify_report(report: Report, want_extra: bool) -> list[str]:
         errors.append(f"재실행 뒤 uv 해시가 바뀜: {first_hash!r} → {second_hash!r}")
     if codes.get("PY_COUNT") != "1":
         errors.append(f"격리 폴더의 Python 3.15 설치가 {codes.get('PY_COUNT')!r}개(1개여야 함)")
+    if want_data and codes.get("DATA_OK") != "1":
+        errors.append(
+            f"묶음 data/ 파일이 user_data_dir 에 같은 해시로 복사되지 않음(DATA_OK={codes.get('DATA_OK')!r})"
+        )
     if want_extra and codes.get("RC_EXTRA") != "0":
         errors.append(f"앱 고유 추가 확인 종료 코드 {codes.get('RC_EXTRA')!r}")
     return errors
@@ -330,6 +336,17 @@ echo "UV_HASH_2=$(sha256sum "$uvbin" | cut -d' ' -f1)"
 echo "== force install"
 sh install-offline.sh --force 2>&1; echo "RC_FORCE=$?"
 echo "PY_COUNT=$(find "$HOME/.local/share/uv/python" -mindepth 1 -maxdepth 1 -type d -name 'cpython-3.15.*' | wc -l)"
+if [ -d /bundle/data ]; then
+  ok=1
+  while read -r want rel; do
+    case "$rel" in
+      data/*)
+        got=$(sha256sum "${XDG_DATA_HOME:-$HOME/.local/share}/$APP/${rel#data/}" 2>/dev/null | cut -d' ' -f1)
+        [ "$got" = "$want" ] || ok=0 ;;
+    esac
+  done </bundle/SHA256SUMS
+  echo "DATA_OK=$ok"
+fi
 if [ -n "${EXTRA:-}" ]; then
   echo "== extra check"
   "$("$uvbin" tool dir)/$APP/bin/python" -c "$EXTRA" 2>&1; echo "RC_EXTRA=$?"
@@ -408,6 +425,15 @@ Run-Wrapper @('-Force')
 Write-Output "RC_FORCE=$global:wrapperRc"
 $pyCount = @(Get-ChildItem -LiteralPath $env:UV_PYTHON_INSTALL_DIR -Directory | Where-Object { $_.Name -match '^cpython-3\.15\.\d+-' }).Count
 Write-Output "PY_COUNT=$pyCount"
+if (Test-Path -LiteralPath (Join-Path $B 'data')) {
+    $dataOk = 1
+    foreach ($line in (Get-Content -LiteralPath (Join-Path $B 'SHA256SUMS') -Encoding UTF8)) {
+        if ($line -notmatch '^([0-9A-Fa-f]{64})\s+\*?data/(.+?)\s*$') { continue }
+        $dest = Join-Path (Join-Path $env:LOCALAPPDATA $App) ($Matches[2] -replace '/', '\')
+        if ((Hash-Of $dest) -ne $Matches[1].ToLowerInvariant()) { $dataOk = 0 }
+    }
+    Write-Output "DATA_OK=$dataOk"
+}
 if ($env:OC_EXTRA) {
     Write-Output '== extra check'
     & (Join-Path $env:UV_TOOL_DIR "$App\Scripts\python.exe") -c $env:OC_EXTRA 2>&1 | ForEach-Object { "$_" }
@@ -603,7 +629,10 @@ def main(argv: list[str] | None = None) -> int:
             output = run_linux(bundle, work, extra)
         else:
             output, extra_errors = run_windows(bundle, work, extra)
-        errors = verify_report(parse_report(output), bool(extra)) + extra_errors
+        errors = (
+            verify_report(parse_report(output), bool(extra), (bundle / "data").is_dir())
+            + extra_errors
+        )
     except (CheckError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         log(f"오프라인 설치 확인 실패: {exc}")
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

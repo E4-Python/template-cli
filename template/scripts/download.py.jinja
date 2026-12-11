@@ -13,6 +13,8 @@
   - uv: astral-sh/uv Release + ``.sha256``
   - Python: ``uv python list`` 의 URL, python-build-standalone 릴리스 SHA256SUMS 대조
   - 제3자 wheel: ``uv pip compile --format pylock.toml`` 결과의 URL·sha256(허용 호스트만)
+- ``EXTRA_FILES``(앱 고유): 데이터 파일(모델 가중치 등)을 묶음 ``data/`` 아래에 동봉, 설치 래퍼가
+  user_data_dir(앱 이름) 아래로 복사. ``--check`` 는 HEAD 로 주소만 보고 해시는 확인하지 못함
 - 받은 파일은 공용 캐시(``~/.cache/e4-offline``, Windows ``%LOCALAPPDATA%\\e4-offline``)에 두고
   sha256 이 맞으면 다시 받지 않음
 - ``--check``(또는 ``OFFLINE_CHECK=1``): 받기 없이 Release 에 필요한 파일이 갖춰졌는지만 확인
@@ -99,11 +101,29 @@ VC_REDIST_UPDATE_HINT = (
 )
 # --- 끝 ---
 
+# --- 앱 고유: 묶음에 동봉할 데이터 파일(모델 가중치 등) ---
+# 각 항목: ExtraFile(url, sha256, path, os). path 는 묶음 안 `data/` 아래 상대 경로(`/` 구분)이고
+# 설치 래퍼가 user_data_dir(앱 이름) 아래 같은 경로로 복사한다(앱이 그곳을 씨앗으로 읽음).
+# os 는 all|linux|windows. sha256 은 받아서 계산한 값을 출처의 공개 해시와 교차 확인해 고정.
+# 예: ExtraFile("https://…/model.pt", "<64자리 sha256>", "models/model.pt", "all")
+EXTRA_FILES: list[ExtraFile] = []
+# --- 앱 고유 끝 ---
+
 T = TypeVar("T")
 
 
 class BundleError(Exception):
     """묶음 만들기 실패(메시지는 그대로 stderr 에 출력)."""
+
+
+@dataclass(frozen=True)
+class ExtraFile:
+    """묶음에 동봉할 데이터 파일 하나(`data/<path>` 로 들어감)."""
+
+    url: str
+    sha256: str
+    path: str
+    os: str = "all"
 
 
 @dataclass(frozen=True)
@@ -209,8 +229,50 @@ def vc_redist_sources(target: Target) -> list[Source]:
     return [Source(VC_REDIST_URL, "vc_redist.x64.exe", VC_REDIST_SHA256, "vcredist")]
 
 
-def check_url_alive(url: str) -> None:
-    """HEAD 로 주소 생존 확인(실패하면 갱신 방법을 담아 BundleError)."""
+def validate_extra_path(path: str) -> str:
+    """`data/` 아래 상대 경로 검사(`..`·절대·드라이브 문자·역슬래시·빈 조각 거부)."""
+    parts = path.split("/")
+    bad = (
+        not path
+        or "\\" in path
+        or path.startswith("/")
+        or any(not part or part in (".", "..") or ":" in part for part in parts)
+    )
+    if bad:
+        raise BundleError(f"EXTRA_FILES path 오류(`data/` 아래 상대 경로만 허용): {path!r}")
+    return path
+
+
+def extra_files(target: Target) -> list[ExtraFile]:
+    """대상 OS 에 해당하는 EXTRA_FILES(경로·os·해시 검사, 묶음 안 중복 path 거부)."""
+    picked: list[ExtraFile] = []
+    seen: set[str] = set()
+    for item in EXTRA_FILES:
+        validate_extra_path(item.path)
+        if item.os not in ("all", "linux", "windows"):
+            raise BundleError(f"EXTRA_FILES os 오류(all|linux|windows): {item.os!r}({item.path})")
+        if not re.fullmatch(r"[0-9a-f]{64}", item.sha256):
+            raise BundleError(f"EXTRA_FILES sha256 오류(64자리 소문자 16진수): {item.path}")
+        if item.os not in ("all", target.os_name):
+            continue
+        if item.path in seen:
+            raise BundleError(f"EXTRA_FILES path 중복: {item.path}")
+        seen.add(item.path)
+        picked.append(item)
+    return picked
+
+
+def extra_sources(target: Target) -> list[Source]:
+    """대상 OS 의 EXTRA_FILES Source(저장 `data/<경로>`)."""
+    sources = []
+    for item in extra_files(target):
+        folder, _, name = item.path.rpartition("/")
+        sources.append(Source(item.url, name, item.sha256, f"data/{folder}".rstrip("/")))
+    return sources
+
+
+def check_url_alive(url: str, hint: str = VC_REDIST_UPDATE_HINT) -> None:
+    """HEAD 로 주소 생존 확인(실패하면 갱신 방법을 담아 BundleError). 해시는 보지 못함."""
 
     def once() -> None:
         with open_head(url):
@@ -219,7 +281,7 @@ def check_url_alive(url: str) -> None:
     try:
         with_retries(once, url)
     except BundleError as exc:
-        raise BundleError(f"{exc}; {VC_REDIST_UPDATE_HINT}") from exc
+        raise BundleError(f"{exc}; {hint}") from exc
 
 
 def fetch_text(url: str) -> str:
@@ -828,7 +890,7 @@ def assemble(
     top = dist.per_os[target.os_name]
     uv_src = uv_source(uv_ver, target)
     py_src = python_source(pick_python(python_entries, target), pbs_sums)
-    vc = vc_redist_sources(target)
+    vc = [*vc_redist_sources(target), *extra_sources(target)]
     fetched = fetch_all(run.cache, [*top, uv_src, py_src, *vc], run.jobs)
     for source in [*top, py_src, *vc]:
         entries.append(Entry(f"{source.folder}/{source.name}".lstrip("/"), fetched[source], 0))
@@ -866,6 +928,9 @@ def run_check(run: Run) -> dict[str, Any]:
     for target in run.targets:
         for source in vc_redist_sources(target):
             check_url_alive(source.url)
+            counts[target.os_name] += 1
+        for source in extra_sources(target):
+            check_url_alive(source.url, f"EXTRA_FILES 의 url·sha256 갱신 필요({source.name})")
             counts[target.os_name] += 1
     log(f"확인 완료: {APP} {run.tag}, 의존 {', '.join(d.wheel for d in dist.deps)}, 파일 {counts}")
     return {"ok": True, "check": True, "tag": run.tag, "files": counts}

@@ -3,7 +3,7 @@
 # - 묶음은 인터넷 PC 에서 download.sh(download.py)로 만든 zip 이고, 풀린 폴더 안에서 `sh install-offline.sh` 로 실행
 # - 하는 일: SHA256SUMS 로 풀린 파일 대조 → 판 비교(표 아래) → uv·Python·wheel 을 묶음에서 쓰게 환경변수를 정하고 install.sh 실행
 # - 이번 설치는 늘 묶음의 uv 로 함(install.sh 가 고르는 Python 3.15 패치판이 묶음에 든 판과 맞아야 해서)
-# - PATH 에 uv 가 없을 때만 묶음의 uv 를 ~/.local/bin 에 복사하고 uv tool update-shell 실행(이미 있는 uv 는 덮어쓰지 않음)
+# - PATH 에도 ~/.local/bin/uv 에도 uv 가 없을 때만 묶음의 uv 를 ~/.local/bin 에 복사하고 uv tool update-shell 실행(이미 있는 uv 는 덮어쓰지 않고 update-shell 도 안 함)
 # - 판 비교(설치된 {{ app_name }} -v ↔ 묶음 install.sh 의 판): 미설치·묶음이 새 판이면 설치, 같으면 건너뜀, 묶음이 옛 판이면 거부
 #   (--force 면 같은 판 재설치·옛 판 되돌림). 판을 읽지 못하면 경고 뒤 설치
 # 사용: sh install-offline.sh [--force]   (종료 코드 0 성공·이미 설치됨, 1 실패, 2 사용법 오류)
@@ -73,9 +73,13 @@ note "묶음 파일 대조 완료: $checked 개"
 [ -f "$D/uv/uv" ] || fail "묶음 uv 없음: $D/uv/uv"
 chmod +x "$D/uv/uv"
 
-# 2) uv: PATH 에 없을 때만 복사(래퍼가 PATH 를 바꾸기 전에 판정)
-if ! command -v uv >/dev/null 2>&1; then
-  bin="$HOME/.local/bin"
+# 2) uv: PATH 에도 대상 위치에도 없을 때만 복사(래퍼가 PATH 를 바꾸기 전에 판정)
+bin="$HOME/.local/bin"
+if command -v uv >/dev/null 2>&1; then
+  :
+elif [ -x "$bin/uv" ]; then
+  note "uv 가 이미 $bin 에 있음: 복사하지 않음(새 셸에서 PATH 반영)"
+else
   mkdir -p "$bin"
   cp "$D/uv/uv" "$bin/uv"
   chmod +x "$bin/uv"

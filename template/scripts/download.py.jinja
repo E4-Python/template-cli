@@ -542,7 +542,7 @@ def compile_pylock(
         raise BundleError(f"pylock 읽기 실패: {exc}") from exc
 
 
-def lock_wheels(lock: dict[str, Any]) -> list[Source]:
+def lock_wheels(lock: dict[str, Any], os_name: str = "linux") -> list[Source]:
     """pylock 에서 제3자 wheel(URL·sha256) 목록. 로컬 경로(dist wheel)는 건너뜀."""
     sources = []
     for pkg in lock.get("packages", []):
@@ -553,10 +553,78 @@ def lock_wheels(lock: dict[str, Any]) -> list[Source]:
         wheels = pkg.get("wheels")
         if not wheels:
             raise BundleError(f"{name} 의 wheel 없음(소스 배포·VCS 의존은 지원하지 않음)")
-        if len(wheels) != 1:
-            raise BundleError(f"{name} 의 wheel 이 {len(wheels)}개(1개만 지원): pylock 확인")
-        sources.append(wheel_source(name, wheels[0]))
+        sources.append(wheel_source(name, pick_wheel(name, wheels, os_name)))
     return sources
+
+
+MAX_GLIBC = (2, 28)  # 문서의 glibc 하한(manylinux_2_28)
+_LEGACY_MANYLINUX = {"manylinux1": (2, 5), "manylinux2010": (2, 12), "manylinux2014": (2, 17)}
+
+
+def _platform_rank(plat_tags: str, os_name: str) -> tuple[int, ...] | None:
+    """플랫폼 태그(점으로 이은 것) 중 대상 OS 에 맞는 최선의 순위. 맞는 게 없으면 None."""
+    best: tuple[int, ...] | None = None
+    for tag in plat_tags.split("."):
+        rank: tuple[int, ...] | None = None
+        if tag == "any":
+            rank = (0,)
+        elif os_name == "windows" and tag == "win_amd64":
+            rank = (1,)
+        elif os_name == "linux" and tag.endswith("_x86_64"):
+            base = tag[: -len("_x86_64")]
+            glibc = _LEGACY_MANYLINUX.get(base)
+            m = re.fullmatch(r"manylinux_(\d+)_(\d+)", base)
+            if m:
+                glibc = (int(m.group(1)), int(m.group(2)))
+            if glibc is not None and glibc <= MAX_GLIBC:
+                rank = (1, *glibc)
+        if rank is not None and (best is None or rank > best):
+            best = rank
+    return best
+
+
+def _wheel_rank(filename: str, os_name: str) -> tuple[int, tuple[int, ...]] | None:
+    """wheel 파일 이름의 (해석기 순위, 플랫폼 순위). 대상에 안 맞으면 None."""
+    parts = filename.removesuffix(".whl").split("-")
+    if len(parts) < 5:
+        return None
+    py_tag, abi_tag, plat_tags = parts[-3:]
+    series = int(PYTHON_SERIES.split(".")[1])
+    cp_exact = f"cp3{series}"
+    abi3_py = re.fullmatch(r"cp3(\d+)", py_tag)
+    if py_tag == cp_exact and abi_tag == cp_exact:
+        interp = 3
+    elif abi_tag == "abi3" and abi3_py and int(abi3_py[1]) <= series:
+        interp = 2
+    elif abi_tag == "none" and py_tag in ("py3", "py2.py3", "py3.py2"):
+        interp = 1
+    else:
+        return None
+    plat = _platform_rank(plat_tags, os_name)
+    return None if plat is None else (interp, plat)
+
+
+def pick_wheel(pkg: str, wheels: list[dict[str, Any]], os_name: str) -> dict[str, Any]:
+    """pylock 의 wheel 여러 개 중 대상(OS·Python 판)에 가장 맞는 하나(결정적).
+
+    순위: 해석기(cp3XY > abi3 > py3/none) 다음 플랫폼(manylinux 판이 높을수록, glibc 2.28 이하).
+    """
+    if len(wheels) == 1:
+        return wheels[0]  # 하나뿐이면 pylock 이 이미 대상에 맞춘 것
+    scored = []
+    for entry in wheels:
+        url = str(entry.get("url", ""))
+        filename = urllib.parse.unquote(PurePosixPath(urllib.parse.urlparse(url).path).name)
+        rank = _wheel_rank(filename, os_name)
+        if rank is not None:
+            scored.append((rank, filename, entry))
+    if not scored:
+        raise BundleError(
+            f"{pkg} 의 wheel {len(wheels)}개 중 {os_name}·Python {PYTHON_SERIES}"
+            f"(glibc {MAX_GLIBC[0]}.{MAX_GLIBC[1]} 이하)에 맞는 것이 없음: pylock 확인"
+        )
+    best = max(r for r, _, _ in scored)
+    return min((fn, e) for r, fn, e in scored if r == best)[1]
 
 
 def wheel_source(pkg: str, entry: dict[str, Any]) -> Source:
@@ -737,7 +805,7 @@ def assemble(
         "".join(f"{path.resolve()}\n" for path in dist_wheels), encoding="utf-8", newline="\n"
     )
     lock = compile_pylock(uv, target, requirements, overrides, work)
-    third = lock_wheels(lock)
+    third = lock_wheels(lock, target.os_name)
     check_wheels_dir([s.name for s in third], [APP_WHEEL, *(d.wheel for d in dist.deps)])
     third_paths = fetch_all(run.cache, third, run.jobs)
     for source in third:

@@ -209,6 +209,19 @@ def test_does_not_overwrite_existing_uv(env: Setup) -> None:
     assert f"PATH0={env.bundle}/uv" in env.log_text()
 
 
+def test_keeps_uv_already_in_target_dir_when_not_on_path(env: Setup) -> None:
+    """PATH 에는 없지만 ~/.local/bin/uv 가 이미 있으면 덮어쓰지 않고 update-shell 도 안 부름."""
+    target = env.home / ".local" / "bin" / "uv"
+    target.parent.mkdir(parents=True)
+    env.write(target, FAKE_UV.replace("UVBIN", "EXISTINGUV"), 0o755)
+    before = target.read_text(encoding="utf-8")
+    result = env.run()
+    assert result.returncode == 0, result.stderr
+    assert target.read_text(encoding="utf-8") == before
+    assert "tool update-shell" not in env.log_text()
+    assert "update-shell 실패" not in result.stderr
+
+
 @pytest.mark.parametrize(
     ("installed", "args", "expect_install", "code", "message"),
     [
@@ -261,3 +274,10 @@ def test_ps1_wrapper_has_bom_and_same_env_names() -> None:
     ):
         assert token in text, token
     assert "[version]" in text and "SHA256SUMS" in text
+    # 대상 위치(uv.exe)에 이미 있으면 복사·update-shell 을 건너뜀
+    assert "Test-Path -LiteralPath $target" in text
+    # PS 5.1 은 Stop 상태에서 네이티브 stderr 가 종료 오류가 되므로 네이티브 호출은 헬퍼를 거침
+    assert "function Invoke-Native" in text and "'Continue'" in text
+    assert "*> $null" not in text and "& $target" not in text.replace("& $Exe", "")
+    for call in ("& $bundleUv", "& $exe", "& $target"):
+        assert call not in text.replace("& $Exe @Arguments", ""), call

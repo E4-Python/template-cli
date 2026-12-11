@@ -3,7 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File install-offline.ps1 [-Force] 로 실행
 # - 하는 일: SHA256SUMS 로 풀린 파일 대조 → 판 비교(표 아래) → uv·Python·wheel 을 묶음에서 쓰게 환경변수를 정하고 install.ps1 실행
 # - 이번 설치는 늘 묶음의 uv 로 함(install.ps1 이 고르는 Python 3.15 패치판이 묶음에 든 판과 맞아야 해서)
-# - PATH 에 uv 가 없을 때만 묶음의 uv 를 %USERPROFILE%\.local\bin 에 복사하고 uv tool update-shell 실행(이미 있는 uv 는 덮어쓰지 않음)
+# - PATH 에도 %USERPROFILE%\.local\bin\uv.exe 에도 uv 가 없을 때만 묶음의 uv 를 거기에 복사하고 uv tool update-shell 실행(이미 있는 uv 는 덮어쓰지 않고 update-shell 도 안 함)
 # - 판 비교(설치된 {{ app_name }} -v ↔ 묶음 install.ps1 의 판): 미설치·묶음이 새 판이면 설치, 같으면 건너뜀, 묶음이 옛 판이면 거부
 #   (-Force 면 같은 판 재설치·옛 판 되돌림). 판을 읽지 못하면 경고 뒤 설치
 # UTF-8 BOM: PS 5.1 -File 은 BOM 없는 UTF-8 을 CP949 로 읽어 한글 주석이 깨지므로 BOM 필수
@@ -17,6 +17,15 @@ function Note([string]$Message) { [Console]::Error.WriteLine($Message) }
 function Fail([string]$Message) { [Console]::Error.WriteLine($Message); exit 1 }
 
 # 값에 공백이 있으면 file URI 로, 없으면 그대로(공백으로 값을 나누는 uv 환경변수용)
+# 네이티브 명령 호출: PS 5.1 은 Stop 상태에서 stderr 출력만으로 종료 오류가 되므로 이 구간만 Continue 로 두고,
+# stdout 줄만 돌려줌(성공 여부는 호출한 쪽이 $LASTEXITCODE 로 판정)
+function Invoke-Native([string]$Exe, [string[]]$Arguments) {
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Exe @Arguments 2>&1 | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }
+    } finally { $ErrorActionPreference = $old }
+}
 function Get-PathOrUri([string]$Path) {
     if ($Path -match '\s') { return ([uri]$Path).AbsoluteUri }
     return $Path
@@ -45,14 +54,19 @@ $bundleUv = Join-Path $D 'uv\uv.exe'
 if (-not (Test-Path -LiteralPath $installScript)) { Fail "install.ps1 없음: 이 묶음은 Windows 용이 아닐 수 있음($D)" }
 if (-not (Test-Path -LiteralPath $bundleUv)) { Fail "묶음 uv 없음: $bundleUv" }
 
-# 2) uv: PATH 에 없을 때만 복사(PATH 를 바꾸기 전에 판정)
+# 2) uv: PATH 에도 대상 위치에도 없을 때만 복사(PATH 를 바꾸기 전에 판정)
 $existing = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $existing) {
-    $bin = Join-Path $env:USERPROFILE '.local\bin'
+$bin = Join-Path $env:USERPROFILE '.local\bin'
+$target = Join-Path $bin 'uv.exe'
+if ($existing) {
+    # PATH 의 uv 를 그대로 둠
+} elseif (Test-Path -LiteralPath $target) {
+    Note "uv 가 이미 $bin 에 있음: 복사하지 않음(새 창에서 PATH 반영)"
+} else {
     New-Item -ItemType Directory -Path $bin -Force | Out-Null
-    Copy-Item -LiteralPath $bundleUv -Destination (Join-Path $bin 'uv.exe') -Force
+    Copy-Item -LiteralPath $bundleUv -Destination $target -Force
     Note "uv 없음: 묶음 uv 를 $bin 에 복사"
-    & (Join-Path $bin 'uv.exe') tool update-shell *> $null
+    $null = Invoke-Native $target @('tool', 'update-shell')
     if ($LASTEXITCODE -ne 0) { Note "uv tool update-shell 실패: 새 창에서 PATH 에 $bin 추가 필요" }
 }
 $env:Path = "$(Join-Path $D 'uv');$env:Path"
@@ -61,11 +75,11 @@ $env:Path = "$(Join-Path $D 'uv');$env:Path"
 $bundle = $null
 $tagLine = Select-String -LiteralPath $installScript -Pattern '^\s*\$AppTag = ''v?(\d+\.\d+\.\d+)''' | Select-Object -First 1
 if ($tagLine) { $bundle = [version]$tagLine.Matches[0].Groups[1].Value }
-$binDir = ((& $bundleUv tool dir --bin) | Out-String).Trim()
+$binDir = ((Invoke-Native $bundleUv @('tool', 'dir', '--bin')) | Out-String).Trim()
 $exe = Join-Path $binDir "$App.exe"
 $installed = $null
 if (Test-Path -LiteralPath $exe) {
-    $text = (& $exe -v 2>$null) -join ' '
+    $text = (Invoke-Native $exe @('-v')) -join ' '
     if ($text -match '(\d+\.\d+\.\d+)') { $installed = [version]$Matches[1] }
     else { Note "경고: 설치된 판을 읽지 못함($exe -v): 판 비교 없이 설치" }
 }

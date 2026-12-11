@@ -293,7 +293,7 @@ def deps(dd: ModuleType) -> list:
 
 def test_install_scripts_list_every_dist_dep(ft: ModuleType, deps: list) -> None:
     """두 설치 스크립트가 pyproject 의 모든 의존 dist wheel(자리표시·배포 저장소·이름)을 가짐."""
-    for name in ft.SCRIPTS:
+    for name in ft.INSTALL_SCRIPTS:
         data = (SCRIPTS / name).read_bytes()
         assert ft.APP_PLACEHOLDER.encode() in data, name
         for dep in deps:

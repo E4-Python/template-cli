@@ -1,0 +1,851 @@
+{%- set env_prefix = app_name | upper | replace('-', '_') -%}
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""{{ app_name }} 오프라인 설치 묶음(zip) 생성(인터넷 PC 에서 실행, 표준 라이브러리만 씀).
+
+- 결과: ``{{ app_name }}-offline-<태그>-<os>.zip``(OS 마다 하나) + 옆의 ``<zip>.sha256``
+- 묶음 안: 판 태그가 채워진 설치 스크립트·dist wheel·uv·Python 3.15·제3자 wheel·설치 래퍼·SHA256SUMS
+- 받는 곳과 검증
+  - dist Release(wheel·설치 스크립트·래퍼): SHA256SUMS 대조(의존 태그는 install 스크립트 DIST_DEPS)
+  - uv: astral-sh/uv Release + ``.sha256``
+  - Python: ``uv python list`` 의 URL, python-build-standalone 릴리스 SHA256SUMS 대조
+  - 제3자 wheel: ``uv pip compile --format pylock.toml`` 결과의 URL·sha256(허용 호스트만)
+- 받은 파일은 공용 캐시(``~/.cache/e4-offline``, Windows ``%LOCALAPPDATA%\\e4-offline``)에 두고
+  sha256 이 맞으면 다시 받지 않음
+- ``--check``(또는 ``OFFLINE_CHECK=1``): 받기 없이 Release 에 필요한 파일이 갖춰졌는지만 확인
+- 결과는 stdout JSON, 진행·오류는 stderr. 종료 코드 0 성공, 1 실패, 2 사용법 오류
+- 이 파일은 다른 저장소 모듈을 import 하지 않는 자립형이다(Release 에서 이 파일만 받아 실행)
+
+예시:
+    uv run --script scripts/download.py --tag v0.6.1 --os linux --out dist/offline
+    OFFLINE_OS=windows uv run --script scripts/download.py --tag v0.6.1
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import IO, Any, TypeVar
+
+APP = "{{ app_name }}"
+APP_WHEEL = "{{ app_name | replace('-', '_') }}"
+DIST_URL_ENV = "{{ env_prefix }}_DIST_URL"
+DIST_URL_DEFAULT = "https://github.com/{{ dist_repo }}/releases/download"
+UV_RELEASE_URL = "https://github.com/astral-sh/uv/releases/download"
+PYTHON_SERIES = "3.15"
+# 제3자 wheel 을 받아도 되는 호스트(PyPI·pytorch 색인). 그 밖이면 실패
+ALLOWED_HOSTS = frozenset(
+    {"files.pythonhosted.org", "download-r2.pytorch.org", "download.pytorch.org"}
+)
+# dist_deps.py 의 PLATFORM_SUFFIXES 와 같은 값(시험이 같은지 고정)
+PLATFORM_SUFFIXES = {
+    "linux": "-*-cp315-cp315-*manylinux*x86_64*.whl",
+    "windows": "-*-cp315-cp315-win_amd64.whl",
+}
+TAG_RE = re.compile(r"v\d+\.\d+\.\d+")
+TIMEOUT = 60
+RETRIES = 3
+USER_AGENT = f"{APP}-offline-download"
+# 이미 압축된 파일은 zip 에서 다시 압축하지 않음
+STORED_SUFFIXES = (".whl", ".gz", ".zip", ".xz")
+
+# --- 앱 고유: 제3자 wheel 해결 추가 인자·overrides ---
+# COMPILE_EXTRA_ARGS: `uv pip compile` 에 더할 인자(예 ["--torch-backend", "cpu"])
+# OVERRIDES: 줄 단위 requirement(묶음에 overrides.txt 로 넣고 해결에도 씀, 비우면 없음)
+COMPILE_EXTRA_ARGS: list[str] = []
+OVERRIDES = ""
+# --- 앱 고유 끝 ---
+
+T = TypeVar("T")
+
+
+class BundleError(Exception):
+    """묶음 만들기 실패(메시지는 그대로 stderr 에 출력)."""
+
+
+@dataclass(frozen=True)
+class Target:
+    """묶음 대상 OS 하나."""
+
+    os_name: str
+    python_platform: str  # uv pip compile --python-platform
+    uv_asset: str
+    uv_member: str  # 압축 안 uv 실행 파일 이름
+    install_script: str
+    wrapper: str
+    libc: str  # uv python list 의 libc 값
+
+
+TARGETS = {
+    "linux": Target(
+        "linux",
+        "x86_64-unknown-linux-gnu",
+        "uv-x86_64-unknown-linux-gnu.tar.gz",
+        "uv",
+        "install.sh",
+        "install-offline.sh",
+        "gnu",
+    ),
+    "windows": Target(
+        "windows",
+        "x86_64-pc-windows-msvc",
+        "uv-x86_64-pc-windows-msvc.zip",
+        "uv.exe",
+        "install.ps1",
+        "install-offline.ps1",
+        "none",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Source:
+    """받을 파일 하나: 주소·저장 이름·기대 sha256·zip 안 폴더."""
+
+    url: str
+    name: str
+    sha256: str
+    folder: str = ""
+
+
+def log(message: str) -> None:
+    """진행 로그(stderr)."""
+    print(message, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- 받기
+
+
+def open_url(url: str) -> IO[bytes]:
+    """URL 응답 열기(시험이 바꿔 끼우는 지점)."""
+    # 기본 Python-urllib 사용자 에이전트는 releases.astral.sh 가 403 으로 거부함
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    return urllib.request.urlopen(request, timeout=TIMEOUT)
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def with_retries(action: Callable[[], T], what: str) -> T:
+    """일시 오류만 3회 재시도(지수 백오프·지터). 4xx(429 제외)는 바로 실패."""
+    last: Exception | None = None
+    for attempt in range(RETRIES):
+        try:
+            return action()
+        except OSError as exc:  # URLError·HTTPError·시간 초과 포함
+            last = exc
+            code = getattr(exc, "code", None)
+            if isinstance(code, int) and 400 <= code < 500 and code != 429:
+                break
+            if attempt + 1 < RETRIES:
+                _sleep(2**attempt + random.random())
+    raise BundleError(f"{what} 받기 실패: {last}")
+
+
+def fetch_bytes(url: str) -> bytes:
+    """작은 파일 받기."""
+
+    def once() -> bytes:
+        with open_url(url) as resp:
+            return resp.read()
+
+    return with_retries(once, url)
+
+
+def fetch_text(url: str) -> str:
+    """작은 텍스트 파일 받기(UTF-8)."""
+    return fetch_bytes(url).decode("utf-8")
+
+
+def sha256_file(path: Path) -> str:
+    """파일의 sha256 소문자 16진수."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def stream_to(url: str, part: Path) -> str:
+    """URL 을 part 파일로 스트리밍하며 sha256 계산(실패하면 part 삭제)."""
+
+    def once() -> str:
+        digest = hashlib.sha256()
+        with open_url(url) as resp, part.open("wb") as out:
+            while chunk := resp.read(1 << 20):
+                digest.update(chunk)
+                out.write(chunk)
+        return digest.hexdigest()
+
+    try:
+        return with_retries(once, url)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
+class Cache:
+    """공용 캐시: ``<루트>/<sha256>/<파일 이름>``. sha256 이 맞을 때만 재사용."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.downloaded = 0
+        self.reused = 0
+        self._lock = threading.Lock()
+
+    def get(self, source: Source) -> Path:
+        """캐시에서 꺼내거나 받아서 경로 반환(해시 불일치면 지우고 실패)."""
+        dest = self.root / source.sha256 / source.name
+        if dest.is_file():
+            if sha256_file(dest) == source.sha256:
+                with self._lock:
+                    self.reused += 1
+                return dest
+            log(f"캐시 해시 불일치로 삭제 후 다시 받음: {source.name}")
+            dest.unlink()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(f"{source.name}.part")
+        log(f"받기: {source.name}")
+        got = stream_to(source.url, part)
+        if got != source.sha256:
+            part.unlink(missing_ok=True)
+            raise BundleError(
+                f"sha256 불일치로 받은 파일 삭제: {source.name}(기대 {source.sha256}, 실제 {got})"
+            )
+        os.replace(part, dest)
+        with self._lock:
+            self.downloaded += 1
+        return dest
+
+
+def default_cache_dir() -> Path:
+    """공용 캐시 폴더(앱이 달라도 함께 씀)."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "e4-offline"
+    return Path.home() / ".cache" / "e4-offline"
+
+
+# ---------------------------------------------------------------- SHA256SUMS
+
+
+def pick_sum(sums_text: str, pattern: str) -> tuple[str, str]:
+    """SHA256SUMS(`<해시>  <파일>`, 파일 앞 `*` 허용)에서 패턴에 맞는 유일한 줄의 (해시, 파일)."""
+    hits: list[tuple[str, str]] = []
+    for line in sums_text.splitlines():
+        parts = line.strip().split(maxsplit=1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].lower(), parts[1].lstrip("*")
+        if "/" in name or not fnmatch.fnmatch(name, pattern):
+            continue
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(f"SHA256SUMS 형식 오류: {name} 해시가 64자리 16진수 아님")
+        hits.append((digest, name))
+    if len(hits) != 1:
+        raise LookupError(f"SHA256SUMS 에서 {pattern} 에 맞는 줄 {len(hits)}개(정확히 1개 필요)")
+    return hits[0]
+
+
+def pick_source(base: str, sums_text: str, pattern: str, folder: str = "") -> Source:
+    """Release 기준 주소·SHA256SUMS 에서 패턴에 맞는 파일 하나의 Source."""
+    try:
+        digest, name = pick_sum(sums_text, pattern)
+    except (ValueError, LookupError) as exc:
+        raise BundleError(f"Release 파일 선택 실패({base}): {exc}") from exc
+    return Source(f"{base}/{urllib.parse.quote(name)}", name, digest, folder)
+
+
+# ---------------------------------------------------------------- dist Release
+
+
+DEPS_RE = re.compile(r'^DIST_DEPS="(?P<body>[^"]*)"', re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class DepRef:
+    """install 스크립트 DIST_DEPS 한 줄: wheel 이름·배포 저장소·태그."""
+
+    wheel: str
+    repo: str
+    tag: str
+
+    def base_url(self) -> str:
+        """기준 주소(`<WHEEL>_DIST_URL` 환경변수가 있으면 그것) + /<태그>."""
+        override = os.environ.get(f"{self.wheel.upper()}_DIST_URL")
+        root = override or f"https://github.com/{self.repo}/releases/download"
+        return f"{root.rstrip('/')}/{self.tag}"
+
+
+def parse_dist_deps(install_sh: str) -> list[DepRef]:
+    """install.sh 의 DIST_DEPS(`<wheel> <저장소> <태그>` 줄)를 읽음. 형식이 틀리면 BundleError."""
+    match = DEPS_RE.search(install_sh)
+    if match is None:
+        raise BundleError(
+            "install.sh 에서 DIST_DEPS 를 찾지 못함(판 태그가 채워진 Release 파일인지 확인)"
+        )
+    deps = []
+    for line in match.group("body").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 3 or not TAG_RE.fullmatch(parts[2]):
+            raise BundleError(f"DIST_DEPS 줄 형식 오류: {line!r}(`<wheel> <저장소> vX.Y.Z` 필요)")
+        deps.append(DepRef(*parts))
+    return deps
+
+
+def app_base_url(tag: str) -> str:
+    """앱 dist Release 의 파일 기준 주소(/<태그> 포함)."""
+    root = os.environ.get(DIST_URL_ENV) or DIST_URL_DEFAULT
+    return f"{root.rstrip('/')}/{tag}"
+
+
+@dataclass
+class DistPlan:
+    """한 태그의 dist Release 해석 결과: 의존 목록과 OS 별 받을 파일."""
+
+    deps: list[DepRef]
+    per_os: dict[str, list[Source]]  # OS -> 묶음 최상위에 둘 파일(wheel·설치 스크립트·래퍼)
+    install_sh: str
+
+
+def resolve_dist(tag: str, targets: list[Target]) -> DistPlan:
+    """dist Release(앱·의존)의 SHA256SUMS 로 OS 별 받을 파일을 정함(받기 없음, 작은 파일만)."""
+    base = app_base_url(tag)
+    sums = fetch_text(f"{base}/SHA256SUMS")
+    # DIST_DEPS 는 어느 설치 스크립트에나 같은 목록이라 install.sh 로 읽음
+    install_source = pick_source(base, sums, "install.sh")
+    install_bytes = fetch_bytes(install_source.url)
+    got = hashlib.sha256(install_bytes).hexdigest()
+    if got != install_source.sha256:
+        raise BundleError(f"sha256 불일치: install.sh(기대 {install_source.sha256}, 실제 {got})")
+    install_sh = install_bytes.decode("utf-8")
+    deps = parse_dist_deps(install_sh)
+    dep_sums = {dep.wheel: fetch_text(f"{dep.base_url()}/SHA256SUMS") for dep in deps}
+    per_os: dict[str, list[Source]] = {}
+    for target in targets:
+        suffix = PLATFORM_SUFFIXES[target.os_name]
+        files = [
+            pick_source(base, sums, f"{APP_WHEEL}{suffix}"),
+            pick_source(base, sums, target.install_script),
+            pick_source(base, sums, target.wrapper),
+        ]
+        for dep in deps:
+            files.append(pick_source(dep.base_url(), dep_sums[dep.wheel], f"{dep.wheel}{suffix}"))
+        per_os[target.os_name] = files
+    return DistPlan(deps, per_os, install_sh)
+
+
+# ---------------------------------------------------------------- uv·Python
+
+
+def local_uv() -> Path:
+    """이 PC 의 uv(`uv run` 이 UV 환경변수로 알려 줌, 없으면 PATH)."""
+    found = os.environ.get("UV") or shutil.which("uv")
+    if not found:
+        raise BundleError(
+            "uv 없음: https://docs.astral.sh/uv/getting-started/installation/ 로 설치"
+        )
+    return Path(found)
+
+
+def run_uv(uv: Path, args: list[str], timeout: int = 600) -> str:
+    """uv 실행 결과 stdout(실패하면 BundleError)."""
+    try:
+        done = subprocess.run(
+            [str(uv), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BundleError(f"uv {' '.join(args[:2])} 실행 실패: {exc}") from exc
+    if done.returncode != 0:
+        raise BundleError(
+            f"uv {' '.join(args[:2])} 실패(종료 코드 {done.returncode}): {done.stderr.strip()}"
+        )
+    return done.stdout
+
+
+def uv_version(uv: Path) -> str:
+    """로컬 uv 의 판(예 0.13.13)."""
+    text = run_uv(uv, ["--version"], timeout=60)
+    match = re.search(r"uv (\d+\.\d+\.\d+)", text)
+    if match is None:
+        raise BundleError(f"uv 판을 읽지 못함: {text.strip()!r}")
+    return match.group(1)
+
+
+def list_pythons(uv: Path) -> list[dict[str, Any]]:
+    """uv 가 아는 받을 수 있는 Python 목록(모든 OS)."""
+    text = run_uv(
+        uv, ["python", "list", "--all-platforms", "--only-downloads", "--output-format", "json"]
+    )
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise BundleError(f"uv python list 출력 해석 실패: {exc}") from exc
+
+
+def pick_python(entries: list[dict[str, Any]], target: Target) -> dict[str, Any]:
+    """대상 OS 의 정식 3.15 최고 patch(cpython·default variant·x86_64). 없으면 uv 갱신 안내."""
+    best: tuple[int, dict[str, Any]] | None = None
+    for entry in entries:
+        match = re.fullmatch(rf"{re.escape(PYTHON_SERIES)}\.(\d+)", str(entry.get("version", "")))
+        if match is None:
+            continue
+        if (
+            entry.get("implementation") != "cpython"
+            or entry.get("variant") != "default"
+            or entry.get("arch") != "x86_64"
+            or entry.get("os") != target.os_name
+            or entry.get("libc") != target.libc
+        ):
+            continue
+        patch = int(match.group(1))
+        if best is None or patch > best[0]:
+            best = (patch, entry)
+    if best is None:
+        raise BundleError(
+            f"uv 가 {target.os_name} 용 정식 Python {PYTHON_SERIES} 를 모름(오래된 판): "
+            "uv self update 뒤 다시 실행"
+        )
+    return best[1]
+
+
+_RELEASE_MARK = "/releases/download/"
+
+
+def python_source(entry: dict[str, Any], sums_cache: dict[str, str]) -> Source:
+    """Python 압축의 Source(저장 `<release>/<파일>`, 이름의 %2B 는 +, 해시는 릴리스 SHA256SUMS)."""
+    url = str(entry["url"])
+    if _RELEASE_MARK not in url:
+        raise BundleError(f"Python 주소 형식 오류({_RELEASE_MARK} 없음): {url}")
+    head, rest = url.split(_RELEASE_MARK, 1)
+    release, _, quoted = rest.partition("/")
+    name = urllib.parse.unquote(quoted)
+    if not release or not name or "/" in name:
+        raise BundleError(f"Python 주소 형식 오류: {url}")
+    sums_url = f"{head}{_RELEASE_MARK}{release}/SHA256SUMS"
+    if sums_url not in sums_cache:
+        sums_cache[sums_url] = fetch_text(sums_url)
+    try:
+        digest, picked = pick_sum(sums_cache[sums_url], name)
+    except (ValueError, LookupError) as exc:
+        raise BundleError(f"Python SHA256SUMS 대조 실패({name}): {exc}") from exc
+    return Source(url, picked, digest, f"python/{release}")
+
+
+def uv_source(version: str, target: Target) -> Source:
+    """uv Release 압축의 Source(해시는 `<압축>.sha256`)."""
+    url = f"{UV_RELEASE_URL}/{version}/{target.uv_asset}"
+    text = fetch_text(f"{url}.sha256").strip()
+    digest = text.split()[0].lower() if text else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise BundleError(f"uv .sha256 형식 오류: {text!r}")
+    return Source(url, target.uv_asset, digest)
+
+
+def extract_uv(archive: Path, member: str, dest: Path) -> None:
+    """uv 압축에서 실행 파일 하나를 dest 로 꺼냄."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if archive.name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as zf:
+            names = [n for n in zf.namelist() if PurePosixPath(n).name == member]
+            if len(names) != 1:
+                raise BundleError(
+                    f"uv 압축에서 {member} {len(names)}개(정확히 1개 필요): {archive.name}"
+                )
+            with zf.open(names[0]) as src, dest.open("wb") as out:
+                shutil.copyfileobj(src, out)
+        return
+    with tarfile.open(archive) as tf:
+        members = [
+            m for m in tf.getmembers() if m.isfile() and PurePosixPath(m.name).name == member
+        ]
+        if len(members) != 1:
+            raise BundleError(
+                f"uv 압축에서 {member} {len(members)}개(정확히 1개 필요): {archive.name}"
+            )
+        src = tf.extractfile(members[0])
+        if src is None:
+            raise BundleError(f"uv 압축 읽기 실패: {archive.name}")
+        with src, dest.open("wb") as out:
+            shutil.copyfileobj(src, out)
+
+
+# ---------------------------------------------------------------- 제3자 wheel
+
+
+def compile_pylock(
+    uv: Path, target: Target, requirements: Path, overrides: Path | None, workdir: Path
+) -> dict[str, Any]:
+    """dist wheel 경로 목록(requirements)을 대상 OS 기준으로 풀어 pylock 내용 반환.
+
+    `pip --platform` 은 환경 마커를 이 PC 기준으로 평가해 교차 OS 묶음에서 의존이 빠져 쓰지 않는다.
+    """
+    out = workdir / "pylock.toml"
+    args = [
+        "pip",
+        "compile",
+        str(requirements),
+        "--python-platform",
+        target.python_platform,
+        "--python-version",
+        PYTHON_SERIES,
+        "--only-binary",
+        ":all:",
+        "--format",
+        "pylock.toml",
+        "--no-config",
+        "-q",
+        "-o",
+        str(out),
+    ]
+    if overrides is not None:
+        args += ["--overrides", str(overrides)]
+    args += COMPILE_EXTRA_ARGS
+    run_uv(uv, args)
+    try:
+        return tomllib.loads(out.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise BundleError(f"pylock 읽기 실패: {exc}") from exc
+
+
+def lock_wheels(lock: dict[str, Any]) -> list[Source]:
+    """pylock 에서 제3자 wheel(URL·sha256) 목록. 로컬 경로(dist wheel)는 건너뜀."""
+    sources = []
+    for pkg in lock.get("packages", []):
+        name = pkg.get("name", "?")
+        archive = pkg.get("archive")
+        if isinstance(archive, dict) and "path" in archive:
+            continue
+        wheels = pkg.get("wheels")
+        if not wheels:
+            raise BundleError(f"{name} 의 wheel 없음(소스 배포·VCS 의존은 지원하지 않음)")
+        if len(wheels) != 1:
+            raise BundleError(f"{name} 의 wheel 이 {len(wheels)}개(1개만 지원): pylock 확인")
+        sources.append(wheel_source(name, wheels[0]))
+    return sources
+
+
+def wheel_source(pkg: str, entry: dict[str, Any]) -> Source:
+    """pylock wheel 항목 하나를 검사해 Source 로(https·허용 호스트·안전한 파일 이름)."""
+    url = str(entry.get("url", ""))
+    digest = str(entry.get("hashes", {}).get("sha256", "")).lower()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_HOSTS:
+        allowed = ", ".join(sorted(ALLOWED_HOSTS))
+        raise BundleError(f"{pkg} wheel 주소가 허용 호스트가 아님: {url}(허용: {allowed})")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise BundleError(f"{pkg} wheel 에 sha256 없음: {url}")
+    name = urllib.parse.unquote(PurePosixPath(parsed.path).name)  # torch 의 %2Bcpu → +cpu
+    if not name.endswith(".whl") or "/" in name or "\\" in name:
+        raise BundleError(f"{pkg} wheel 파일 이름 오류: {name!r}")
+    return Source(url, name, digest, "wheels")
+
+
+def normalize_dist(name: str) -> str:
+    """wheel 파일 이름 앞부분을 비교용 이름으로(대소문자·구분자 통일)."""
+    return re.sub(r"[-_.]+", "_", name.split("-")[0]).lower()
+
+
+def check_wheels_dir(names: list[str], forbidden: list[str]) -> None:
+    """wheels/ 에 dist wheel·앱 이름 파일이 있으면 실패(PyPI 의 동명 패키지 차단)."""
+    banned = {normalize_dist(n) for n in forbidden}
+    bad = sorted(n for n in names if normalize_dist(n) in banned)
+    if bad:
+        raise BundleError(
+            f"wheels/ 에 dist wheel·앱 이름 파일이 있음(동명 패키지 의심): {', '.join(bad)}"
+        )
+
+
+# ---------------------------------------------------------------- 묶음 만들기
+
+
+@dataclass(frozen=True)
+class Entry:
+    """zip 에 넣을 파일: 묶음 폴더 안 상대 경로·원본·권한."""
+
+    rel: str
+    src: Path
+    mode: int
+
+
+def exec_mode(rel: str) -> int:
+    """실행 권한이 필요한 파일(uv·sh)은 0o755, 나머지 0o644."""
+    return 0o755 if rel.endswith(".sh") or rel in ("uv/uv", "uv/uv.exe") else 0o644
+
+
+def sums_text(entries: list[Entry]) -> str:
+    """묶음 안 파일의 SHA256SUMS 본문(래퍼가 풀린 파일을 대조)."""
+    return "".join(f"{sha256_file(e.src)}  {e.rel}\n" for e in sorted(entries, key=lambda e: e.rel))
+
+
+def write_zip(zip_path: Path, root: str, entries: list[Entry]) -> None:
+    """실행 권한(external_attr)을 보존해 zip 작성."""
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for entry in sorted(entries, key=lambda e: e.rel):
+            size = entry.src.stat().st_size
+            stamp = time.localtime(max(entry.src.stat().st_mtime, 315532800))[:6]
+            info = zipfile.ZipInfo(f"{root}/{entry.rel}", date_time=stamp)
+            info.external_attr = (stat.S_IFREG | entry.mode) << 16
+            stored = entry.rel.endswith(STORED_SUFFIXES)
+            info.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+            with (
+                entry.src.open("rb") as src,
+                zf.open(info, "w", force_zip64=size >= 1 << 30) as out,
+            ):
+                shutil.copyfileobj(src, out, 1 << 20)
+
+
+@dataclass
+class Run:
+    """한 번의 실행 설정."""
+
+    tag: str
+    targets: list[Target]
+    out: Path
+    cache: Cache
+    jobs: int
+
+
+def fetch_all(cache: Cache, sources: list[Source], jobs: int) -> dict[Source, Path]:
+    """독립 파일을 병렬로 받아 Source → 경로(같은 해시·이름은 한 번만, 실패는 모아서 보고)."""
+    unique = list(dict.fromkeys(sources))
+    results: dict[Source, Path] = {}
+    errors: list[str] = []
+
+    def one(source: Source) -> None:
+        try:
+            results[source] = cache.get(source)
+        except BundleError as exc:
+            errors.append(str(exc))
+
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        list(pool.map(one, unique))
+    if errors:
+        raise BundleError("; ".join(sorted(errors)))
+    return results
+
+
+def build_target(
+    run: Run,
+    target: Target,
+    dist: DistPlan,
+    uv: Path,
+    uv_ver: str,
+    python_entries: list[dict[str, Any]],
+    pbs_sums: dict[str, str],
+) -> dict[str, Any]:
+    """OS 하나의 zip 을 만들어 결과 요약 반환(실패하면 반쯤 만든 zip 을 지움)."""
+    root = f"{APP}-offline-{run.tag}-{target.os_name}"
+    zip_path = run.out / f"{root}.zip"
+    sha_path = Path(f"{zip_path}.sha256")
+    before = (run.cache.downloaded, run.cache.reused)
+    run.out.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(dir=run.out, prefix=".stage-") as tmp:
+            stage = Path(tmp)
+            entries = assemble(run, target, dist, uv, uv_ver, python_entries, pbs_sums, stage)
+            sums = stage / "SHA256SUMS"
+            sums.write_text(sums_text(entries), encoding="utf-8", newline="\n")
+            entries.append(Entry("SHA256SUMS", sums, 0o644))
+            write_zip(zip_path, root, entries)
+        digest = sha256_file(zip_path)
+        sha_path.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8", newline="\n")
+    except BaseException:
+        zip_path.unlink(missing_ok=True)
+        sha_path.unlink(missing_ok=True)
+        raise
+    size = zip_path.stat().st_size
+    log(f"묶음 완료: {zip_path}({size / 1e6:.1f}MB)")
+    return {
+        "os": target.os_name,
+        "zip": str(zip_path),
+        "sha256_file": str(sha_path),
+        "sha256": digest,
+        "size": size,
+        "downloaded": run.cache.downloaded - before[0],
+        "reused": run.cache.reused - before[1],
+    }
+
+
+def assemble(
+    run: Run,
+    target: Target,
+    dist: DistPlan,
+    uv: Path,
+    uv_ver: str,
+    python_entries: list[dict[str, Any]],
+    pbs_sums: dict[str, str],
+    stage: Path,
+) -> list[Entry]:
+    """묶음에 들어갈 파일을 받고 stage 에 모아 Entry 목록을 만듦."""
+    entries: list[Entry] = []
+    top = dist.per_os[target.os_name]
+    uv_src = uv_source(uv_ver, target)
+    py_src = python_source(pick_python(python_entries, target), pbs_sums)
+    fetched = fetch_all(run.cache, [*top, uv_src, py_src], run.jobs)
+    for source in [*top, py_src]:
+        entries.append(Entry(f"{source.folder}/{source.name}".lstrip("/"), fetched[source], 0))
+    uv_bin = stage / "uv" / target.uv_member
+    extract_uv(fetched[uv_src], target.uv_member, uv_bin)
+    entries.append(Entry(f"uv/{target.uv_member}", uv_bin, 0))
+
+    overrides: Path | None = None
+    if OVERRIDES.strip():
+        overrides = stage / "overrides.txt"
+        overrides.write_text(OVERRIDES.strip() + "\n", encoding="utf-8", newline="\n")
+        entries.append(Entry("overrides.txt", overrides, 0))
+
+    dist_wheels = [fetched[s] for s in top if s.name.endswith(".whl")]
+    work = stage / "compile"
+    work.mkdir()
+    requirements = work / "requirements.txt"
+    requirements.write_text(
+        "".join(f"{path.resolve()}\n" for path in dist_wheels), encoding="utf-8", newline="\n"
+    )
+    lock = compile_pylock(uv, target, requirements, overrides, work)
+    third = lock_wheels(lock)
+    check_wheels_dir([s.name for s in third], [APP_WHEEL, *(d.wheel for d in dist.deps)])
+    third_paths = fetch_all(run.cache, third, run.jobs)
+    for source in third:
+        entries.append(Entry(f"wheels/{source.name}", third_paths[source], 0))
+    log(f"[{target.os_name}] 제3자 wheel {len(third)}개")
+    return [Entry(e.rel, e.src, exec_mode(e.rel)) for e in entries]
+
+
+def run_check(run: Run) -> dict[str, Any]:
+    """확인 모드: 받기 없이 Release 에 필요한 파일이 갖춰졌는지만 봄."""
+    dist = resolve_dist(run.tag, run.targets)
+    counts = {os_name: len(files) for os_name, files in dist.per_os.items()}
+    log(f"확인 완료: {APP} {run.tag}, 의존 {', '.join(d.wheel for d in dist.deps)}, 파일 {counts}")
+    return {"ok": True, "check": True, "tag": run.tag, "files": counts}
+
+
+def run_build(run: Run) -> dict[str, Any]:
+    """묶음 만들기 전체."""
+    started = time.perf_counter()
+    uv = local_uv()
+    uv_ver = uv_version(uv)
+    dist = resolve_dist(run.tag, run.targets)
+    pythons = list_pythons(uv)
+    pbs_sums: dict[str, str] = {}
+    zips = [build_target(run, t, dist, uv, uv_ver, pythons, pbs_sums) for t in run.targets]
+    return {
+        "ok": True,
+        "tag": run.tag,
+        "zips": zips,
+        "downloaded": run.cache.downloaded,
+        "reused": run.cache.reused,
+        "seconds": round(time.perf_counter() - started, 1),
+    }
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def env_flag(name: str) -> bool:
+    """환경변수 불리언(1·true·yes)."""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """명령행 파서."""
+    parser = argparse.ArgumentParser(
+        description=f"{APP} 오프라인 설치 묶음(zip) 만들기(인터넷 PC 에서 실행)",
+        epilog=(
+            "예:\n"
+            "  uv run --script scripts/download.py --tag v0.6.1 --os linux --out dist/offline\n"
+            "  OFFLINE_OS=windows uv run --script scripts/download.py --tag v0.6.1\n"
+            "환경변수: OFFLINE_OS(linux|windows|all), OFFLINE_CHECK=1(확인 모드)\n"
+            "종료 코드: 0 성공, 1 실패, 2 사용법 오류"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--tag", required=True, help="정식판 태그 vX.Y.Z(개발판은 지원 안 함)")
+    parser.add_argument(
+        "--os",
+        choices=["linux", "windows", "all"],
+        default=os.environ.get("OFFLINE_OS") or "all",
+        help="대상 OS(기본 all, 환경변수 OFFLINE_OS)",
+    )
+    parser.add_argument(
+        "--out", type=Path, default=Path.cwd(), help="zip 을 둘 폴더(기본: 현재 폴더)"
+    )
+    parser.add_argument("--cache-dir", type=Path, default=None, help="공용 캐시 폴더")
+    parser.add_argument("-j", "--jobs", type=int, default=4, help="동시에 받을 파일 수(기본 4)")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        default=env_flag("OFFLINE_CHECK"),
+        help="받지 않고 Release 파일 구성만 확인(환경변수 OFFLINE_CHECK=1)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """진입점."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not TAG_RE.fullmatch(args.tag):
+        parser.error(f"--tag 는 정식판 vX.Y.Z 꼴이어야 함(받은 값: {args.tag})")
+    if args.os not in ("linux", "windows", "all"):
+        parser.error(f"OFFLINE_OS 는 linux|windows|all 이어야 함(받은 값: {args.os})")
+    if args.jobs < 1:
+        parser.error("--jobs 는 1 이상")
+    targets = list(TARGETS.values()) if args.os == "all" else [TARGETS[args.os]]
+    cache = Cache(args.cache_dir or default_cache_dir())
+    run = Run(args.tag, targets, args.out, cache, args.jobs)
+    try:
+        result = run_check(run) if args.check else run_build(run)
+    except (BundleError, ValueError, LookupError, OSError) as exc:
+        log(f"오프라인 묶음 만들기 실패: {exc}")
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _utf8_streams() -> None:
+    """표준 스트림 UTF-8 고정(로캘 기본 인코딩 의존 방지)."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+if __name__ == "__main__":
+    _utf8_streams()
+    sys.exit(main())

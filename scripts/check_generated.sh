@@ -141,13 +141,22 @@ check_one() {
   fi
   # 배포 저장소 README 원본(생성물 .gitignore 의 /dist/* 예외. 템플릿 쪽에서도 ignore 에 걸려 빠지기 쉬움)
   test -f "$dest/dist/README.md"
+  # 오프라인 묶음 만들기(download 셋)·설치 래퍼 둘, release.yml 첨부·dist_expect·dist_branch_files 에 반영
+  local f
+  for f in download.py download.sh download.ps1 install-offline.sh install-offline.ps1; do
+    test -f "$dest/scripts/$f"
+  done
+  for f in assets/download.sh assets/download.ps1 assets/download-iex.ps1 assets/download.py \
+    assets/install-offline.sh assets/install-offline.ps1 'download-iex.ps1=download.ps1' \
+    '^        download.py$' '^        install-offline.ps1$'; do
+    grep -q -- "$f" "$dest/.github/workflows/release.yml" || { echo "[$combo] release.yml 에 $f 없음" >&2; exit 1; }
+  done
   if [ "$combo" = minimal ]; then
     test ! -e "$dest/src/demo_minimal/config.py" && test ! -e "$dest/src/demo_minimal/config.example.yaml"
   fi
   echo "::endgroup::"
 
   echo "::group::[$combo] 정적 검사(셸 문법·워크플로 YAML)"
-  local f
   for f in "$dest"/scripts/*.sh "$dest"/.githooks/pre-push; do
     bash -n "$f"
     # pre-push 는 git 이 넘기는 네 값을 다 읽어야 해서 안 쓰는 변수 경고(SC2034)만 뺌

@@ -1,0 +1,124 @@
+{%- set env_prefix = app_name | upper | replace('-', '_') -%}
+"""scripts/download.sh 시험: 로컬 http 서버의 가짜 Release 와 가짜 uv 로 끝까지 돌림(네트워크 없음).
+
+가짜 uv 는 `uv run --script <파일> 인자…` 를 python3 로 바꿔 실행한다. 설치본 시험에서는 건너뜀.
+"""
+
+from __future__ import annotations
+
+import functools
+import http.server
+import os
+import platform
+import shutil
+import subprocess
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+DOWNLOAD_SH = ROOT / "scripts" / "download.sh"
+pytestmark = pytest.mark.skipif(
+    not DOWNLOAD_SH.is_file() or shutil.which("sh") is None or platform.system() != "Linux",
+    reason="scripts 폴더 없음(설치본 시험) 또는 Linux sh 없음",
+)
+
+APP_ENV = "{{ env_prefix }}_DIST_URL"
+TAG = "v1.0.0"
+FAKE_UV = """#!/bin/sh
+[ "$1" = --version ] && { echo "uv 0.0.0"; exit 0; }
+[ "$1 $2" = "run --script" ] || { echo "예상 밖 인자: $*" >&2; exit 9; }
+shift 2
+exec python3 "$@"
+"""
+STUB_PY = """import os, sys
+print("ARGS=" + " ".join(sys.argv[1:]))
+print("OS=" + os.environ.get("OFFLINE_OS", ""))
+print("CHECK=" + os.environ.get("OFFLINE_CHECK", ""))
+sys.exit(int(os.environ.get("STUB_RC", "0")))
+"""
+
+
+class _Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        pass
+
+
+@pytest.fixture
+def release(tmp_path: Path) -> Iterator[tuple[Path, str]]:
+    www = tmp_path / "www"
+    (www / "app" / TAG).mkdir(parents=True)
+    (www / "app" / TAG / "download.py").write_text(STUB_PY, encoding="utf-8")
+    handler = functools.partial(_Quiet, directory=str(www))
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield www, f"http://127.0.0.1:{httpd.server_address[1]}/app"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _run(
+    tmp_path: Path, base: str, *args: str, tag: str = TAG, **env: str
+) -> subprocess.CompletedProcess[str]:
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir(exist_ok=True)
+    uv = fakebin / "uv"
+    uv.write_text(FAKE_UV, encoding="utf-8", newline="\n")
+    uv.chmod(0o755)
+    script = DOWNLOAD_SH.read_text(encoding="utf-8").replace("__APP_TAG__", tag)
+    shell = tmp_path / "download.sh"
+    shell.write_text(script, encoding="utf-8", newline="\n")
+    return subprocess.run(
+        ["sh", str(shell), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={
+            **os.environ,
+            "PATH": f"{fakebin}{os.pathsep}{os.environ['PATH']}",
+            APP_ENV: base,
+            **env,
+        },
+        timeout=60,
+        check=False,
+    )
+
+
+def test_fetches_same_tag_download_py_and_passes_tag_and_args(
+    release: tuple[Path, str], tmp_path: Path
+) -> None:
+    _, base = release
+    result = _run(tmp_path, base, "--os", "linux", "--check")
+    assert result.returncode == 0, result.stderr
+    assert f"ARGS=--tag {TAG} --os linux --check" in result.stdout
+    assert f"{base}/{TAG}/download.py" in result.stderr
+
+
+def test_offline_env_vars_reach_download_py(release: tuple[Path, str], tmp_path: Path) -> None:
+    _, base = release
+    result = _run(tmp_path, base, OFFLINE_OS="windows", OFFLINE_CHECK="1")
+    assert result.returncode == 0, result.stderr
+    assert "OS=windows" in result.stdout and "CHECK=1" in result.stdout
+
+
+def test_exit_code_of_download_py_is_returned(release: tuple[Path, str], tmp_path: Path) -> None:
+    _, base = release
+    assert _run(tmp_path, base, STUB_RC="3").returncode == 3
+
+
+def test_missing_download_py_for_tag_fails(release: tuple[Path, str], tmp_path: Path) -> None:
+    _, base = release
+    result = _run(tmp_path, base, tag="v9.9.9")
+    assert result.returncode == 1
+    assert "download.py 받기 실패" in result.stderr
+
+
+def test_unfilled_placeholder_fails(release: tuple[Path, str], tmp_path: Path) -> None:
+    _, base = release
+    result = _run(tmp_path, base, tag="__APP_TAG__")
+    assert result.returncode == 1
+    assert "자리표시 미치환" in result.stderr

@@ -114,6 +114,12 @@ def test_strip_uv_from_path_removes_only_dirs_with_uv(oc: ModuleType, tmp_path: 
     assert oc.strip_uv_from_path(value, ("uv.exe",)) == str(without)
 
 
+def test_ps51_env_drops_psmodulepath_any_case(oc: ModuleType) -> None:
+    # pwsh 7 의 PSModulePath 를 물려받으면 PS 5.1 이 Get-FileHash 를 못 찾음(CI 실측)
+    env = oc.ps51_env({"PSModulePath": "x", "PSMODULEPATH": "y", "PATH": "p"})
+    assert env == {"PATH": "p"}
+
+
 GOOD = f"""BLOCK_WEB=ok
 BLOCK_UV=ok
 == first install

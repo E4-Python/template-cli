@@ -416,9 +416,19 @@ if ($env:OC_EXTRA) {
 """
 
 
+def ps51_env(base: dict[str, str]) -> dict[str, str]:
+    """PowerShell 5.1 자식용 환경: PSModulePath 를 뺀다.
+
+    워크플로 step 기본 셸 pwsh 7 의 PSModulePath 를 물려받으면 5.1 이 내장 모듈을 못 불러
+    Get-FileHash 등이 'not recognized' 로 실패한다(빼면 5.1 이 제 기본값을 다시 만든다).
+    """
+    return {k: v for k, v in base.items() if k.upper() != "PSMODULEPATH"}
+
+
 def powershell(command: str, **kwargs) -> subprocess.CompletedProcess[str]:  # noqa: ANN003
     """PowerShell 5.1 로 명령 하나 실행."""
     cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]
+    kwargs.setdefault("env", ps51_env(dict(os.environ)))
     return subprocess.run(
         cmd,
         capture_output=True,
@@ -498,6 +508,7 @@ def run_windows(bundle: Path, work: Path, extra: str) -> tuple[str, list[str]]:
         "HTTP_PROXY": CLOSED_PROXY, "HTTPS_PROXY": CLOSED_PROXY, "ALL_PROXY": CLOSED_PROXY,
         "OC_APP": APP, "OC_BUNDLE": str(bundle), "OC_EXTRA": extra,
     }  # fmt: skip
+    env = ps51_env(env)
     env["PATH"] = strip_uv_from_path(env.get("PATH", ""), ("uv.exe",))
     errors: list[str] = []
     errors += check_vc_redist(bundle)

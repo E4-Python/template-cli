@@ -471,6 +471,60 @@ def test_lock_wheels_skips_local_paths_and_rejects_sdist(dl: ModuleType) -> None
         dl.lock_wheels({"packages": [{"name": "src", "sdist": {"url": "x"}}]})
 
 
+CN = "charset_normalizer-3.4.4"
+MANY = "manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64"
+
+
+def _picked(dl: ModuleType, os_name: str, *names: str) -> str:
+    wheels = [
+        {"url": f"https://files.pythonhosted.org/p/{n}", "hashes": {"sha256": "a" * 64}}
+        for n in names
+    ]
+    return dl.pick_wheel("pkg", wheels, os_name)["url"].rsplit("/", 1)[1]
+
+
+def test_pick_wheel_charset_normalizer_linux(dl: ModuleType) -> None:
+    cp = f"{CN}-cp315-cp315-{MANY}.whl"
+    names = [f"{CN}-py3-none-any.whl", f"{CN}-cp37-abi3-{MANY}.whl", cp]
+    assert _picked(dl, "linux", *names) == cp
+    assert _picked(dl, "linux", *reversed(names)) == cp
+
+
+def test_pick_wheel_fonttools_linux(dl: ModuleType) -> None:
+    cp = "fonttools-4.60.0-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+    assert _picked(dl, "linux", "fonttools-4.60.0-py3-none-any.whl", cp) == cp
+
+
+def test_pick_wheel_opencv_prefers_highest_manylinux(dl: ModuleType) -> None:
+    high = "opencv-4.12.0-cp37-abi3-manylinux_2_28_x86_64.whl"
+    low = "opencv-4.12.0-cp37-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+    assert _picked(dl, "linux", low, high) == high
+    assert _picked(dl, "linux", high, low) == high
+
+
+def test_pick_wheel_charset_normalizer_windows(dl: ModuleType) -> None:
+    cp = f"{CN}-cp315-cp315-win_amd64.whl"
+    names = [f"{CN}-py3-none-any.whl", f"{CN}-cp37-abi3-win_amd64.whl", cp]
+    assert _picked(dl, "windows", *names) == cp
+
+
+def test_pick_wheel_rejects_newer_glibc_and_foreign_platform(dl: ModuleType) -> None:
+    with pytest.raises(dl.BundleError, match="맞는 것이 없음"):
+        _picked(
+            dl,
+            "linux",
+            "a-1-cp315-cp315-manylinux_2_34_x86_64.whl",
+            "a-1-cp315-cp315-win_amd64.whl",
+        )
+    with pytest.raises(dl.BundleError, match="맞는 것이 없음"):
+        _picked(dl, "linux", "a-1-cp315-cp315-win_amd64.whl", "a-1-cp37-abi3-win_amd64.whl")
+
+
+def test_pick_wheel_single_is_kept(dl: ModuleType) -> None:
+    for only in ("a-1-py3-none-any.whl", "a-1-cp315-cp315-manylinux_2_34_x86_64.whl"):
+        assert _picked(dl, "linux", only) == only
+
+
 # ---------------------------------------------------------------- 캐시·재시도
 
 

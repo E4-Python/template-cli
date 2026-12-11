@@ -149,8 +149,8 @@ sha256sum -c <zip>.sha256          # Windows: (Get-FileHash <zip>).Hash 가 .sha
   거부(종료 1). `--force`(Windows `-Force`)면 같은 판 재설치·옛 판 되돌림. 설정 파일·데이터는 건드리지 않는다.
 - 여러 앱을 설치하면 uv·Python·공용 wheel 이 묶음마다 중복된다(약 80MB). 앱마다 `uv tool` 의 별도 venv 라 의존 판이 달라도 충돌하지 않는다.
 
-크기(실측, Linux x86_64 기준): zip 은 `rtsp-recorder` 약 126MB(Windows 약 81MB), 설치 뒤 디스크 사용은 약 291MB(zip 의 약 2.3배)였다.
-torch 같은 큰 의존이 있는 앱은 훨씬 크다(`video-analyzer-yolo` Linux zip 약 545MB, 설치 뒤 약 1.6GB: zip 의 약 3배를 여유로 잡는다).
+크기(실측, Linux x86_64 기준): 제3자 의존이 적은 앱의 zip 은 약 126MB(Windows 약 81MB), 설치 뒤 디스크 사용은 약 291MB(zip 의 약 2.3배)였다.
+torch 같은 큰 의존이 있는 앱은 훨씬 크다(CPU torch 를 쓰는 앱은 Linux zip 약 545MB, 설치 뒤 약 1.6GB: zip 의 약 3배를 여유로 잡는다).
 
 앱 고유 설정(`scripts/download.py` 의 `# --- 앱 고유: 제3자 wheel 해결 추가 인자·overrides ---` 구간): 제3자 wheel 을 풀 때 쓸 추가 인자
 (`COMPILE_EXTRA_ARGS`, 예 `["--torch-backend", "cpu"]`)와 `overrides.txt` 내용(`OVERRIDES`)을 적는다. `install.sh`·`install.ps1` 의 앱 고유 설치 명령과 같은 뜻이어야 한다.

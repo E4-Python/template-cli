@@ -309,11 +309,22 @@
 
         # 3) 돌던 서비스 정지: 정지 표지 → 30초 대기 → 시간 초과 때만 프로세스 트리 강제 종료
         #    ({{ app_name }} service stop 과 같은 순서. 이전 판에 그 명령이 없을 수 있어 직접 처리)
+        #    예약 작업 조회가 막힌 세션(SSH 표준 사용자의 CIM 접근 거부 등)은 종료 오류가 나
+        #    -ErrorAction 으로 막히지 않으므로 try 로 받고 서비스 정지만 건너뜀
+        function Get-AppTasks([string]$Name) {
+            try {
+                if ($Name) { return @(Get-ScheduledTask -TaskPath $TaskPath -TaskName $Name -ErrorAction SilentlyContinue) }
+                return @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue)
+            } catch {
+                Note "예약 작업 조회 불가($($_.Exception.Message.Trim())): 돌던 서비스 정지 건너뜀"
+                return @()
+            }
+        }
         function Test-TaskRunning([string]$Name) {
-            $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $Name -ErrorAction SilentlyContinue
+            $t = Get-AppTasks $Name | Select-Object -First 1
             return ($t -and $t.State -eq 'Running')
         }
-        $tasks = @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue)
+        $tasks = @(Get-AppTasks)
         foreach ($task in $tasks) {
             if ($task.State -ne 'Running') { continue }
             $name = $task.TaskName

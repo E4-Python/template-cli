@@ -76,6 +76,17 @@ USER_AGENT = f"{APP}-offline-download"
 # 이미 압축된 파일은 zip 에서 다시 압축하지 않음
 STORED_SUFFIXES = (".whl", ".gz", ".zip", ".xz")
 
+
+@dataclass(frozen=True)
+class ExtraFile:
+    """묶음에 동봉할 데이터 파일 하나(`data/<path>` 로 들어감)."""
+
+    url: str
+    sha256: str
+    path: str
+    os: str = "all"
+
+
 # --- 앱 고유: 제3자 wheel 해결 추가 인자·overrides ---
 # COMPILE_EXTRA_ARGS: `uv pip compile` 에 더할 인자(예 ["--torch-backend", "cpu"])
 # OVERRIDES: 줄 단위 requirement(묶음에 overrides.txt 로 넣고 해결에도 씀, 비우면 없음)
@@ -114,16 +125,6 @@ T = TypeVar("T")
 
 class BundleError(Exception):
     """묶음 만들기 실패(메시지는 그대로 stderr 에 출력)."""
-
-
-@dataclass(frozen=True)
-class ExtraFile:
-    """묶음에 동봉할 데이터 파일 하나(`data/<path>` 로 들어감)."""
-
-    url: str
-    sha256: str
-    path: str
-    os: str = "all"
 
 
 @dataclass(frozen=True)

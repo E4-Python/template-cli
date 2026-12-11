@@ -908,3 +908,9 @@ def test_download_scripts_need_only_app_placeholder(tmp_path: Path) -> None:
 def test_download_ps1_starts_with_bom() -> None:
     assert (SCRIPTS / "download.ps1").read_bytes().startswith(b"\xef\xbb\xbf")
     assert (SCRIPTS / "install-offline.ps1").read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+def test_extra_file_class_precedes_app_specific_section() -> None:
+    """앱이 EXTRA_FILES 를 채워도 import 때 NameError 가 나지 않게 ExtraFile 이 앞서 정의됨."""
+    text = (SCRIPTS / "download.py").read_text(encoding="utf-8")
+    assert text.index("class ExtraFile") < text.index("EXTRA_FILES: list[ExtraFile]")

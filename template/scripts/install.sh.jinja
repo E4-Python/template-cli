@@ -295,7 +295,7 @@ EOF
   had_exe=0
   [ ! -e "$old_exe" ] || had_exe=1
   cfg_result=kept
-  if [ -n "${{ '{' }}{{ env_prefix }}_CONFIG:-}" ] || [ -n "${CONFIG_FILE:-}" ]; then cfg_result=env; fi
+  if [ -n "${{ '{' }}{{ env_prefix }}_CONFIG:-}" ] || [ -n "${CONFIG_FILE:-}" ]; then cfg_result=fromenv; fi
   first_install=0
   if [ ! -e "$old_exe" ] && [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/{{ app_name }}/config.yaml" ] &&
     [ -z "${{ '{' }}{{ env_prefix }}_CONFIG:-}" ] && [ -z "${CONFIG_FILE:-}" ]; then
@@ -377,10 +377,11 @@ EOF
 {%- if has_config %}
   # shellcheck disable=SC2031  # clean_run 하위 셸의 XDG_CONFIG_HOME 변경은 의도(여기는 사용자 값)
   if [ "$had_exe" -eq 1 ]; then head_msg="업데이트 완료"; else head_msg="첫 설치 완료"; fi
+  # shellcheck disable=SC2031  # clean_run 하위 셸의 XDG_CONFIG_HOME 변경은 의도(여기는 사용자 값)
   case "$cfg_result" in
     created) note "$head_msg: 설정 파일을 만듦. 다음: ${XDG_CONFIG_HOME:-$HOME/.config}/{{ app_name }}/config.yaml 을 고친 뒤 {{ run_line }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}" ;;
     failed) note "$head_msg: 설정 파일은 만들지 못함. {{ app_name }} init 으로 만든 뒤 {{ run_line }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}" ;;
-    env) note "$head_msg: 환경변수로 지정한 설정을 씀(설정 파일은 만들지 않음). 설정·데이터는 그대로 둠" ;;
+    fromenv) note "$head_msg: 환경변수로 지정한 설정을 씀(설정 파일은 만들지 않음). 설정·데이터는 그대로 둠" ;;
     *) note "$head_msg: 이미 있는 설정·데이터는 그대로 둠" ;;
   esac
 {%- endif %}

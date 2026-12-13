@@ -5,7 +5,7 @@
 {%- if has_service %}
 # - 서비스: 작업 스케줄러 폴더 \{{ app_name }}\ 의 작업 전체(`--name` 으로 등록한 것 포함)를 정지 표지 → 30초 대기 → 시간 초과 때만 강제 종료한 뒤 등록 해제.
 #   예약 작업 조회·해제 예외는 삼키지 않고 "관리자 PowerShell 에서 다시 실행" 안내와 함께 종료 코드 1 로 끝내며 프로그램은 지우지 않음.
-#   상태 폴더에 실행 중인 service-*.run.json 기록이 있는데 작업이 하나도 안 보이면(권한 때문에 조회가 비어 보일 수 있음) 같은 방식으로 종료 1.
+#   상태 폴더에 service-*.run.json 기록이 있는데 작업이 하나도 안 보이면(관리자가 아니면 기록만으로, 관리자면 살아 있는 프로세스가 있을 때만 실패하고 죽은 기록은 정리)(권한 때문에 조회가 비어 보일 수 있음) 같은 방식으로 종료 1.
 #   정상 해제 뒤 남은 service-*.log 만 있는 것은 기록으로 치지 않음
 # - 백그라운드 실행(`{{ app_name }} background start`): 상태 폴더의 background-*.json 의 pid 와 시작 시각(FILETIME)이 모두 맞는 프로세스만
 #   정지 표지 → 30초 대기 → 시간 초과 때만 프로세스 트리 강제 종료(시작 시각이 다르면 재사용된 pid 라 건드리지 않음)
@@ -42,7 +42,10 @@
             throw $Message
         }
 
-        if (@($ScriptArgs).Count -gt 0) {
+        # 인자는 파일 실행(ScriptPath 있음)일 때만 본다: irm | iex 의 $args 는 $null 이거나 부른 쪽의 인자일 수 있음
+        $cliArgs = @()
+        if ($ScriptPath -and $null -ne $ScriptArgs) { $cliArgs = @($ScriptArgs | Where-Object { $null -ne $_ }) }
+        if ($cliArgs.Count -gt 0) {
             [Console]::Error.WriteLine('사용: uninstall.ps1 (인자 없음)')
             if ($ScriptPath) { exit 2 }
             throw '사용: uninstall.ps1 (인자 없음)'
@@ -83,6 +86,12 @@
             return 'other'
         }
 
+        # 기록($null 가능)의 프로세스가 아직 살아 있으면(ours·unreadable) $true
+        function Test-RecAlive($Rec) {
+            if (-not $Rec) { return $false }
+            return ((Get-ProcState $Rec.pid $Rec.started) -in @('ours', 'unreadable'))
+        }
+
         # 프로세스가 $Seconds 초 안에 끝나면 $true
         function Wait-ProcGone($ProcId, $Started, [int]$Seconds) {
             $deadline = (Get-Date).AddSeconds($Seconds)
@@ -115,32 +124,44 @@
             $queryFailed = $true
             Add-Failure "예약 작업 조회 실패($($_.Exception.Message.Trim())): $adminHint"
         }
-        # 정상 해제 뒤 남는 service-*.log 는 기록이 아님. 실행 중인 service-*.run.json 만 서비스가 있었다는 근거
-        $liveServiceRecords = @()
-        foreach ($rf in @(Get-ChildItem -LiteralPath $StateDir -Filter 'service-*.run.json' -File -ErrorAction SilentlyContinue)) {
-            $rec = Read-Record $rf.FullName
-            if ($rec -and (Get-ProcState $rec.pid $rec.started) -in @('ours', 'unreadable')) { $liveServiceRecords += $rf }
-        }
-        if (-not $queryFailed -and $tasks.Count -eq 0 -and $liveServiceRecords.Count -gt 0) {
-            Add-Failure "서비스 실행 기록($($liveServiceRecords.Count) 개)은 있는데 예약 작업이 보이지 않음(권한 부족일 수 있음): $adminHint"
+        # 정상 해제 뒤 남는 service-*.log 는 기록이 아님. service-*.run.json 이 있으면 서비스가 있었다는 근거
+        # (정전·강제 종료 뒤에는 프로세스가 죽은 기록만 남을 수 있음)
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $serviceRecords = @(Get-ChildItem -LiteralPath $StateDir -Filter 'service-*.run.json' -File -ErrorAction SilentlyContinue)
+        $liveServiceRecords = @($serviceRecords | Where-Object { Test-RecAlive (Read-Record $_.FullName) })
+        if (-not $queryFailed -and $tasks.Count -eq 0 -and $serviceRecords.Count -gt 0) {
+            if (-not $isAdmin) {
+                # 일반 권한이면 작업이 가려져 안 보일 수 있으므로 기록(생사 무관)이 있으면 실패
+                Add-Failure "서비스 실행 기록($($serviceRecords.Count) 개)은 있는데 예약 작업이 보이지 않음(권한 부족일 수 있음): $adminHint"
+            } elseif ($liveServiceRecords.Count -gt 0) {
+                Add-Failure "서비스 프로세스($($liveServiceRecords.Count) 개)가 실행 중인데 예약 작업이 보이지 않음: 작업 스케줄러 폴더 $TaskPath 확인"
+            } else {
+                # 관리자인데 작업이 없고 프로세스도 죽어 있음: 남은 죽은 기록만 정리하고 진행
+                foreach ($rf in $serviceRecords) { Remove-Item -LiteralPath $rf.FullName -ErrorAction SilentlyContinue }
+                Note "죽은 서비스 기록 정리: $($serviceRecords.Count) 개"
+            }
         }
         foreach ($task in $tasks) {
             $name = $task.TaskName
             try {
-                if ($task.State -eq 'Running') {
+                $runFile = Join-Path $StateDir "service-$name.run.json"
+                $rec = Read-Record $runFile
+                # 작업 상태만이 아니라 run.json 의 실제 프로세스가 끝났는지도 본다
+                if ($task.State -eq 'Running' -or (Test-RecAlive $rec)) {
                     Note "서비스 정지: $name"
                     $marker = Join-Path $StateDir "service-$name.stop"
                     New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
                     New-Item -ItemType File -Path $marker -Force | Out-Null
                     $deadline = (Get-Date).AddSeconds($StopWait)
-                    while ((Test-TaskRunning $name) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-                    if (Test-TaskRunning $name) {
+                    while (((Test-TaskRunning $name) -or (Test-RecAlive $rec)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+                    if ((Test-TaskRunning $name) -or (Test-RecAlive $rec)) {
                         Note "서비스 정지 시간 초과: $name 강제 종료"
-                        $rec = Read-Record (Join-Path $StateDir "service-$name.run.json")
                         if ($rec -and (Get-ProcState $rec.pid $rec.started) -eq 'ours') {
                             Invoke-Quiet { taskkill /PID $rec.pid /T /F } | Out-Null
                         }
                         Stop-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction Stop
+                        if ($rec) { Wait-ProcGone $rec.pid $rec.started 5 | Out-Null }
+                        if (Test-RecAlive $rec) { throw "프로세스 pid $($rec.pid) 가 계속 실행 중" }
                     }
                     Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
                 }
@@ -156,38 +177,48 @@
         }
         if ($tasks.Count -eq 0 -and -not $queryFailed -and $liveServiceRecords.Count -eq 0) { Note '등록된 서비스 없음' }
 
-        # 2) 백그라운드 실행: 기록의 pid 와 시작 시각이 모두 맞는 프로세스만 정지
+        # 2) 백그라운드 실행: 띄운 프로세스(background-<이름>.json)와 실제 실행 프로세스(.run.json)를 모두 봄
+        #    (Windows venv python 은 둘이 다른 프로세스일 수 있음). 각 기록의 pid 와 시작 시각이 맞는 프로세스만 정지
+        $instances = @{}
         foreach ($rf in @(Get-ChildItem -LiteralPath $StateDir -Filter 'background-*.json' -File -ErrorAction SilentlyContinue)) {
-            if ($rf.Name -like '*.run.json') { continue }
-            $inst = [IO.Path]::GetFileNameWithoutExtension($rf.Name)
-            $rec = Read-Record $rf.FullName
-            $procState = 'gone'
-            if ($rec) { $procState = Get-ProcState $rec.pid $rec.started }
-            $stopFile = Join-Path $StateDir "$inst.stop"
+            if ($rf.Name -like '*.run.json') { $instances[$rf.Name.Substring(0, $rf.Name.Length - 9)] = $true }
+            else { $instances[[IO.Path]::GetFileNameWithoutExtension($rf.Name)] = $true }
+        }
+        foreach ($inst in @($instances.Keys | Sort-Object)) {
+            $mainFile = Join-Path $StateDir "$inst.json"
             $runFile = Join-Path $StateDir "$inst.run.json"
-            if ($procState -in @('gone', 'other')) {
-                # 끝났거나 pid 가 재사용됨(시작 시각이 다름): 프로세스는 건드리지 않고 남은 기록만 지움
-                Remove-Item -LiteralPath $rf.FullName, $runFile, $stopFile -ErrorAction SilentlyContinue
+            $stopFile = Join-Path $StateDir "$inst.stop"
+            $recs = @()
+            foreach ($f in @($mainFile, $runFile)) {
+                if (Test-Path -LiteralPath $f) { $r = Read-Record $f; if ($r) { $recs += $r } }
+            }
+            $anyAlive = { @($recs | Where-Object { Test-RecAlive $_ }).Count -gt 0 }
+            if (-not (& $anyAlive)) {
+                # 모두 끝났거나 pid 가 재사용됨(시작 시각이 다름): 프로세스는 건드리지 않고 남은 기록만 지움
+                Remove-Item -LiteralPath $mainFile, $runFile, $stopFile -ErrorAction SilentlyContinue
                 Note "백그라운드 기록 정리(실행 중 아님): $inst"
                 continue
             }
-            Note "백그라운드 실행 정지: $inst (pid $($rec.pid))"
+            Note "백그라운드 실행 정지: $inst"
             New-Item -ItemType File -Path $stopFile -Force | Out-Null
-            if (-not (Wait-ProcGone $rec.pid $rec.started $StopWait)) {
+            $deadline = (Get-Date).AddSeconds($StopWait)
+            while ((& $anyAlive) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            if (& $anyAlive) {
+                Note "백그라운드 정지 시간 초과: $inst 남은 프로세스 강제 종료"
                 # 시작 시각을 못 읽는(unreadable) 프로세스는 내 것인지 확인할 수 없어 강제 종료하지 않음
-                if ($procState -eq 'ours') {
-                    Note "백그라운드 정지 시간 초과: $inst 강제 종료"
-                    Invoke-Quiet { taskkill /PID $rec.pid /T /F } | Out-Null
-                    Wait-ProcGone $rec.pid $rec.started 5 | Out-Null
+                foreach ($r in $recs) {
+                    if ((Get-ProcState $r.pid $r.started) -eq 'ours') { Invoke-Quiet { taskkill /PID $r.pid /T /F } | Out-Null }
                 }
+                $deadline = (Get-Date).AddSeconds(5)
+                while ((& $anyAlive) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
             }
-            if ((Get-ProcState $rec.pid $rec.started) -in @('ours', 'unreadable')) {
+            if (& $anyAlive) {
                 Remove-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue
-                Add-Failure "백그라운드 정지 실패: $inst (pid $($rec.pid) 가 계속 실행 중)"
+                Add-Failure "백그라운드 정지 실패: $inst (프로세스가 계속 실행 중)"
                 continue
             }
-            Remove-Item -LiteralPath $rf.FullName, $runFile, $stopFile -ErrorAction SilentlyContinue
-            Note "백그라운드 실행 정지: $inst"
+            Remove-Item -LiteralPath $mainFile, $runFile, $stopFile -ErrorAction SilentlyContinue
+            Note "백그라운드 실행 정지 완료: $inst"
         }
 
         if ($state.Failures -gt 0) {
@@ -208,7 +239,13 @@
             if (Test-Path -LiteralPath $candidate) { $uv = $candidate }
         }
         if (-not $uv) {
-            Note '프로그램: uv 없음, 이미 지워진 것으로 봄'
+            # uv 를 못 찾았을 때: 기본 tool 폴더에 프로그램이 남아 있으면 지운 것이 아니므로 실패(uv 는 설치하지 않음)
+            $tools = $env:UV_TOOL_DIR
+            if (-not $tools) { $tools = Join-Path $env:APPDATA 'uv\tools' }
+            if (Test-Path -LiteralPath (Join-Path $tools $App)) {
+                Fail "프로그램 삭제 불가: uv 를 찾지 못했는데 $(Join-Path $tools $App) 가 남아 있음(uv 를 설치하거나 오프라인 묶음의 uninstall.ps1 을 사용)"
+            }
+            Note "프로그램: 이미 삭제됨(uv 없음, $(Join-Path $tools $App) 없음)"
         } else {
             $toolDir = ((& $uv tool dir) | Out-String).Trim()
             if ($LASTEXITCODE -ne 0) { Fail "uv tool dir 실패: $uv" }

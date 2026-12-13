@@ -192,7 +192,9 @@ case "$1 $2" in
   "tool install")
     mkdir -p "$FAKE_TOOLS/$FAKE_APP/bin" "$FAKE_BIN"
     printf '#!/bin/sh\\necho "final 3.15.2"\\n' > "$FAKE_TOOLS/$FAKE_APP/bin/python"
-    printf '#!/bin/sh\\necho "APPRUN $*" >> "$FAKE_LOG"\\nexit 0\\n' > "$FAKE_BIN/$FAKE_APP"
+    printf '#!/bin/sh\\necho "APPRUN $*" >> "$FAKE_LOG"\\n' > "$FAKE_BIN/$FAKE_APP"
+    printf '[ "$1" != init ] || [ -z "${FAKE_INIT_FAIL:-}" ] || exit 1\\n' >> "$FAKE_BIN/$FAKE_APP"
+    echo "exit 0" >> "$FAKE_BIN/$FAKE_APP"
     chmod +x "$FAKE_TOOLS/$FAKE_APP/bin/python" "$FAKE_BIN/$FAKE_APP" ;;
 esac
 exit 0
@@ -315,7 +317,15 @@ def test_first_install_creates_config_after_install(inst: InstallEnv) -> None:
     )
     assert inst.calls("APPRUN init") == 1
     assert "다음:" in result.stderr and "config.yaml" in result.stderr
-    assert "업데이트 완료" not in result.stderr
+    assert "첫 설치 완료" in result.stderr and "업데이트 완료" not in result.stderr
+
+
+def test_init_failure_does_not_tell_to_edit_config(inst: InstallEnv) -> None:
+    result = inst.run(FAKE_INIT_FAIL="1")
+    assert result.returncode == 0, result.stderr
+    assert "설정 파일 생성 실패" in result.stderr
+    assert "설정 파일은 만들지 못함" in result.stderr
+    assert "을 고친 뒤" not in result.stderr
 
 
 @pytest.mark.parametrize("case", ["exe", "config", "app_env", "generic_env"])
@@ -337,7 +347,12 @@ def test_no_config_is_created_unless_first_install(
     result = inst.run(**env)
     assert result.returncode == 0, result.stderr
     assert inst.calls("APPRUN init") == 0
-    assert "업데이트 완료" in result.stderr
+    # 실행 파일이 원래 있었는지로 설치/업데이트를 나누고, 설정은 사실대로 말함
+    assert ("업데이트 완료" if case == "exe" else "첫 설치 완료") in result.stderr
+    if case in ("app_env", "generic_env"):
+        assert "환경변수로 지정한 설정" in result.stderr
+    else:
+        assert "이미 있는 설정·데이터는 그대로 둠" in result.stderr
 
 
 def test_first_install_judged_before_uv_tool_install(inst: InstallEnv) -> None:

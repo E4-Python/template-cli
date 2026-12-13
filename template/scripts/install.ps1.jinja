@@ -110,7 +110,10 @@
 
         # --force·-Force 또는 환경변수 {{ app_name | upper | replace('-', '_') }}_FORCE=1 → 모든 패키지 다시 설치
         $force = ($env:{{ app_name | upper | replace('-', '_') }}_FORCE -in @('1', 'true', 'yes'))
-        foreach ($arg in @($ScriptArgs)) {
+        # 인자는 파일 실행(ScriptPath 있음)일 때만 본다: irm | iex 의 $args 는 $null 이거나 부른 쪽의 인자일 수 있음
+        $cliArgs = @()
+        if ($ScriptPath -and $null -ne $ScriptArgs) { $cliArgs = @($ScriptArgs | Where-Object { $null -ne $_ }) }
+        foreach ($arg in $cliArgs) {
             if ($arg -in @('--force', '-force', '-Force')) { $force = $true }
             else { Fail "알 수 없는 인자: $arg (사용: install.ps1 [--force])" }
         }

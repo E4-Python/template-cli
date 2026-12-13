@@ -34,7 +34,7 @@ cd my-app && uvx copier update                         # 템플릿 새 태그 �
 | `subcommands` | 빈 값 | 앱 하위 명령(쉼표 구분, 예 `live, batch`). 명령마다 공통 옵션이 붙음. `init`·`service`·`background` 는 못 씀 |
 | `service_command` | `subcommands` 첫 항목 | service·background·헬스·`--duration` 이 붙는 하위 명령(`has_service` 이고 하위 명령이 있을 때만) |
 | `has_docker` | `false` | 컨테이너 이미지(`Dockerfile`·이미지 검증·GHCR 워크플로) |
-| `dist_deps` | e4cli `v0.1.0` | 의존 dist wheel 목록(`name`·`repo`·`tag`), e4cli 필수 |
+| `dist_deps` | e4cli `v0.4.0` | 의존 dist wheel 목록(`name`·`repo`·`tag`), e4cli 필수 |
 
 `dist_deps` 는 비공개 소스 저장소의 git 태그 의존이다. 정식판 wheel 은 공개 `<repo>-dist` 에 같은 태그로 있어야 한다.
 

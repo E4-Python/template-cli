@@ -209,7 +209,7 @@ torch 같은 큰 의존이 있는 앱은 훨씬 크다(CPU torch 를 쓰는 앱�
 
 **오프라인 설치 CI**(`offline-check.yml`, `scripts/offline_check.py`): 공개 dist Release 로 묶음을 만들어 인터넷을 끊고 설치한다(Linux 는 `docker --network none`
 의 `almalinux:8`, Windows 는 프로그램별 방화벽 차단과 격리한 사용자 폴더). 첫 설치·같은 묶음 재실행(uv 해시 유지)·`--force`·Python 1개·재설치 뒤 제거·앱 고유 추가 확인
-(`OFFLINE_EXTRA_CHECK`)을 본다. 설치 스크립트·래퍼 변경 PR 은 최신 정식판 위에 브랜치 파일(`setup.*`·`uninstall.*` 포함)을 덮어 확인하고(PR 코드의 wheel 이 아니라 최신 정식판 wheel 을 검사), release 성공 뒤에도 돈다.
+(`OFFLINE_EXTRA_CHECK`)을 본다. `init` 이 만든 설정 그대로는 `background start` 를 거부하는 프로그램(비밀번호 파일 필요 등)은 시작용 설정 파일 경로를 `OFFLINE_BG_CONFIG` 에 적는다. 설치 스크립트·래퍼 변경 PR 은 최신 정식판 위에 브랜치 파일(`setup.*`·`uninstall.*` 포함)을 덮어 확인하고(PR 코드의 wheel 이 아니라 최신 정식판 wheel 을 검사), release 성공 뒤에도 돈다.
 CI 로 못 보는 것: 표준 사용자 SSH(CIM 거부), VC++ 런타임이 없는 PC 의 래퍼 안내·종료 3(CI 는 관리자라 바로 설치), 관리자가 아닌 실행. 이 셋은 설치 코드를 바꿀 때만 깨끗한 검증 VM 으로 확인한다.
 
 앱 고유 설정(`scripts/download.py` 의 `# --- 앱 고유: 제3자 wheel 해결 추가 인자·overrides ---` 구간): 제3자 wheel 을 풀 때 쓸 추가 인자

@@ -19,6 +19,7 @@ download.py 로 오프라인 묶음(맨 위 setup·uninstall, 나머지는 files
   재설치 뒤 묶음의 uninstall 을 돌려 종료 0·실행 파일과 도구 폴더 삭제 확인
 - Windows 는 위에 더해 scripts/*.ps1 전부를 PowerShell 5.1 파서(Parser::ParseFile)로 문법 검사하고,
   서비스가 있는 프로그램이면 `background start` 로 띄운 채 uninstall.ps1 을 돌려 프로세스 0개·프로그램 삭제·종료 0 을 본다.
+  init 이 만든 설정 그대로는 시작을 거부하는 프로그램은 환경변수 OFFLINE_BG_CONFIG(저장소 기준 경로)로 시작용 설정을 준다.
   이어 죽은 service-*.run.json 기록을 둔 채 uninstall.ps1 을 다시 돌려 관리자면 종료 0·기록 정리,
   일반 권한이면 종료 1·기록 유지인지 본다(러너 권한에 맞는 쪽만 맞으면 통과)
 - 미러·묶음·격리 폴더는 RUNNER_TEMP(없으면 작업 폴더) 아래 둔다(ARC dind 는 그 폴더 기준으로 마운트)
@@ -517,8 +518,11 @@ Write-Output '== uninstall'
 $toolDir = Join-Path $env:UV_TOOL_DIR $App
 $exePath = Join-Path $env:UV_TOOL_BIN_DIR "$App.exe"
 if ($env:OC_SERVICE -eq '1') {
+    # 시작용 설정은 여기서만 준다(설치 단계에 주면 첫 설치의 init 확인을 건너뜀)
+    if ($env:OC_BG_CONFIG) { $env:CONFIG_FILE = $env:OC_BG_CONFIG }
     & $exePath background start 2>&1 | ForEach-Object { "$_" }
     Write-Output "RC_BGSTART=$LASTEXITCODE"
+    if ($env:OC_BG_CONFIG) { Remove-Item Env:CONFIG_FILE }
     Start-Sleep -Seconds 3
 }
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $B 'uninstall.ps1') 2>&1 | ForEach-Object { "$_" }
@@ -616,7 +620,17 @@ def check_vc_redist(bundle: Path) -> list[str]:
     return errors
 
 
-def run_windows(bundle: Path, work: Path, extra: str) -> tuple[str, list[str]]:
+def background_config(value: str, root: Path = ROOT) -> str:
+    """OFFLINE_BG_CONFIG(저장소 기준 경로)의 절대 경로. 빈 값이면 빈 문자열, 파일이 없으면 CheckError."""
+    if not value.strip():
+        return ""
+    path = (root / value.strip()).resolve()
+    if not path.is_file():
+        raise CheckError(f"OFFLINE_BG_CONFIG 파일 없음: {path}(저장소 기준 경로로 지정)")
+    return str(path)
+
+
+def run_windows(bundle: Path, work: Path, extra: str, bg_config: str = "") -> tuple[str, list[str]]:
     """격리 사용자 폴더·방화벽 차단 아래 PS 5.1 로 시나리오 실행. (출력, 추가 오류) 반환."""
     iso = work / "iso"
     shutil.rmtree(iso, ignore_errors=True)
@@ -634,6 +648,7 @@ def run_windows(bundle: Path, work: Path, extra: str) -> tuple[str, list[str]]:
         "UV_CACHE_DIR": str(dirs["cache"]), "UV_NO_MODIFY_PATH": "1",
         "HTTP_PROXY": CLOSED_PROXY, "HTTPS_PROXY": CLOSED_PROXY, "ALL_PROXY": CLOSED_PROXY,
         "OC_APP": APP, "OC_BUNDLE": str(bundle), "OC_EXTRA": extra, "OC_SERVICE": "1" if HAS_SERVICE else "0",
+        "OC_BG_CONFIG": bg_config,
     }  # fmt: skip
     env = ps51_env(env)
     env["PATH"] = strip_uv_from_path(env.get("PATH", ""), ("uv.exe",))
@@ -690,7 +705,8 @@ def build_parser() -> argparse.ArgumentParser:
     """인자 파서."""
     parser = argparse.ArgumentParser(
         description="오프라인 설치 확인(공개 dist Release 미러 → 묶음 → 인터넷 차단 설치)",
-        epilog="종료 코드: 0 성공, 1 실패, 2 사용법 오류. 앱 고유 추가 확인은 환경변수 OFFLINE_EXTRA_CHECK.",
+        epilog="종료 코드: 0 성공, 1 실패, 2 사용법 오류. 앱 고유 추가 확인은 환경변수 OFFLINE_EXTRA_CHECK, "
+        "background 시작용 설정은 OFFLINE_BG_CONFIG.",
     )
     parser.add_argument(
         "--tag",
@@ -721,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
     work = args.work or work_root() / "offline-check"
     work.mkdir(parents=True, exist_ok=True)
     try:
+        bg_config = background_config(os.environ.get("OFFLINE_BG_CONFIG", ""))
         tag = resolve_tag(args.tag, DIST_REPO)
         log(f"확인 대상: {APP} {tag}({args.os_name}, overlay={args.overlay})")
         base = os.environ.get(DIST_URL_ENV) or RELEASE_DOWNLOAD.format(repo=DIST_REPO)
@@ -730,7 +747,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.os_name == "linux":
             output = run_linux(bundle, work, extra)
         else:
-            output, extra_errors = run_windows(bundle, work, extra)
+            output, extra_errors = run_windows(bundle, work, extra, bg_config)
         errors = (
             verify_report(
                 parse_report(output),

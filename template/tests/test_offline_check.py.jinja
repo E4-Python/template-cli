@@ -230,3 +230,12 @@ def test_data_ok_required_only_when_bundle_has_data(oc: ModuleType) -> None:
     for text in (GOOD, GOOD.replace("PY_COUNT=1\n", "PY_COUNT=1\nDATA_OK=0\n")):
         errors = oc.verify_report(oc.parse_report(text), want_extra=True, want_data=True)
         assert any("DATA_OK" in e for e in errors), errors
+
+
+def test_background_config_resolves_from_root(oc: ModuleType, tmp_path: Path) -> None:
+    """빈 값은 지정 없음, 저장소 기준 경로는 절대 경로, 없는 파일은 묶음을 만들기 전에 오류."""
+    (tmp_path / "bg.yaml").write_text("a: 1\n", encoding="utf-8")
+    assert oc.background_config("  ", tmp_path) == ""
+    assert oc.background_config("bg.yaml", tmp_path) == str((tmp_path / "bg.yaml").resolve())
+    with pytest.raises(oc.CheckError):
+        oc.background_config("none.yaml", tmp_path)

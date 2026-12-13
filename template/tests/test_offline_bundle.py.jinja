@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import re
+import shutil
 import sys
 import tarfile
 import urllib.error
@@ -905,6 +906,16 @@ def test_pick_python_takes_highest_stable_patch(dl: ModuleType) -> None:
 def test_pick_python_without_stable_315_suggests_uv_update(dl: ModuleType) -> None:
     with pytest.raises(dl.BundleError, match="uv self update"):
         dl.pick_python([_py("3.15.0b2")], dl.TARGETS["linux-x86_64"])
+
+
+def test_real_uv_lists_python_for_every_target(dl: ModuleType) -> None:
+    """실제 uv 목록(내장 자료, 네트워크 없음)에 다른 OS·CPU 용 Python 도 나오는지 확인."""
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv 실행 파일 없음")
+    entries = dl.list_pythons(Path(uv))
+    for target in dl.TARGETS.values():
+        assert dl.pick_python(entries, target)["arch"] == target.arch
 
 
 def test_python_source_decodes_plus_and_uses_release_folder(dl: ModuleType, world: World) -> None:

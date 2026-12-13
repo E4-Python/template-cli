@@ -16,10 +16,9 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
    - `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY`: 배포 저장소 쓰기용 조직 GitHub App(E4-Actions `python-wheels` 의 "공개 배포" 참고)
 5. 저장소 변수 `ARC_STATUS_URL`(조직 러너 상태 주소): `ci.yml`·`release.yml` 맨 앞
    `runner` job(`E4-Actions/workflows/actions/pick-runner@v1`)이 역할(linux·linux-large·windows)→러너 라벨 map 을 만들어
-   나머지 job 의 `runs-on`·`runner_*` 입력에 준다. 없거나 응답이 실패하면 GitHub 기본 러너를 쓴다.
+   나머지 job 의 `runs-on`·`runner_*` 입력에 준다. 상태 조회가 실패하면 GitHub 호스트 러너로 넘어가지 않고 실패한다.
    저장소 변수 `RUNNER_LIGHT`(값 `arc-linux-low`)는 앞단 `runner`·`version` job 과 `pr-title`·`prune` 호출이 쓸 러너 라벨이다.
-   없으면 `ubuntu-latest`(GitHub 호스트 러너)를 쓴다. 호스트 러너 한도가 바닥났거나 ARC 가 멈췄으면 설정·삭제로 바꾼다
-   (ARC 가 멈춘 채 변수가 있으면 앞단 job 이 오래 queued 로 머문다: 변수 삭제 → 대기 중 실행 취소 → 다시 실행).
+   반드시 설정해야 하며 GitHub 호스트 러너(`ubuntu-latest`)로 가는 기본값은 없다(ARC 가 멈추면 앞단 job 이 queued 로 머물고 릴리스도 멈춘다).
 6. 공개 배포 저장소 `{{ dist_repo }}` 를 만들고(E4-Actions `scripts/create_dist_repo.py`) GitHub App 설치 대상에 추가한다.
    README 원본은 이 저장소의 `dist/README.md`.
 7. 앱 소유 파일(`README.md`, `src/{{ package_name }}/cli.py`{% if has_config %}·`config.py`·`config.example.yaml`{% endif %}, `tests/test_cli.py`)에 앱 옵션·본 동작을 쓴다.
@@ -170,5 +169,5 @@ CI 로 못 보는 것: 표준 사용자 SSH(CIM 거부), VC++ 런타임이 없�
 {%- if has_docker %}
 - **컨테이너 이미지**: `release.yml` 이 GHCR 에 정식 `vX.Y.Z`·`sha-<7자리>`, 개발판 `<X.Y.Z.devN-g<sha>>`·`edge` 태그로 올린다(`latest` 없음). 올리기 전 `scripts/ci_verify_image.sh` 가 비루트 UID·`.py`/심볼 제거·`--target test` 등을 검증한다.
 {%- endif %}
-- **러너·의존성**: `ci.yml`·`release.yml` 앞단의 `runner` job 이 `ARC_STATUS_URL` 에서 역할별 러너 라벨을 받는다(실패 시 GitHub 기본 러너). `release.yml` 의 wheel·이미지 빌드는 공개 배포 저장소 wheel 만 써서 읽기 토큰이 필요 없고, PR CI 의 `uv sync` 만 비공개 git 의존 토큰을 쓴다.
+- **러너·의존성**: `ci.yml`·`release.yml` 앞단의 `runner` job 이 `ARC_STATUS_URL` 에서 역할별 러너 라벨을 받는다(실패하면 GitHub 호스트 러너로 넘어가지 않고 멈춘다). `release.yml` 의 wheel·이미지 빌드는 공개 배포 저장소 wheel 만 써서 읽기 토큰이 필요 없고, PR CI 의 `uv sync` 만 비공개 git 의존 토큰을 쓴다.
 

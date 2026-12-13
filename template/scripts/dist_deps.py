@@ -14,10 +14,14 @@ import tomllib
 from dataclasses import dataclass
 
 GITHUB_RE = re.compile(r"https://github\.com/(?P<repo>[\w.-]+/[\w.-]+?)(?:\.git)?/?")
+# 플랫폼: linux-x86_64·linux-arm64·windows. ``linux`` 는 linux-x86_64 의 별칭
 PLATFORM_SUFFIXES = {
-    "linux": "-*-cp315-cp315-*manylinux*x86_64*.whl",
+    "linux-x86_64": "-*-cp315-cp315-*manylinux*x86_64*.whl",
+    "linux-arm64": "-*-cp315-cp315-*manylinux*aarch64*.whl",
     "windows": "-*-cp315-cp315-win_amd64.whl",
 }
+PLATFORM_ALIASES = {"linux": "linux-x86_64"}
+PLATFORMS = (*PLATFORM_SUFFIXES, *PLATFORM_ALIASES)
 
 
 @dataclass(frozen=True)
@@ -37,7 +41,7 @@ class DistDep:
 
     def pattern(self, platform: str) -> str:
         """플랫폼 wheel 파일 이름 패턴(fnmatch)."""
-        return f"{self.wheel}{PLATFORM_SUFFIXES[platform]}"
+        return f"{self.wheel}{PLATFORM_SUFFIXES[PLATFORM_ALIASES.get(platform, platform)]}"
 
     def to_dict(self) -> dict[str, str]:
         """JSON 출력용 사전."""

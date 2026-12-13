@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # python-wheels 재사용 워크플로의 post_install 훅(시험 잡 마지막): 사용자 설치 경로 시험.
-# 판을 채운 설치 스크립트 + 두 OS wheel({{ app_name }}·의존 dist wheel 목록 전부) 한 폴더로 설치 스크립트를 두 번(설치·갱신) 돌리고,
+# 판을 채운 설치 스크립트 + 두 OS·두 Linux CPU wheel({{ app_name }}·의존 dist wheel 목록 전부) 한 폴더로 설치 스크립트를 두 번(설치·갱신) 돌리고,
 # 이어서 공개 배포 저장소 배치(<기준>/{{ app_name }}/<판>/…·<기준>/<의존 wheel 이름>/<태그>/…, 폴더마다 SHA256SUMS)를 만들어
 # 로컬 HTTP 서버로 서빙하고 HTTP 받기 경로를 시험한다(Linux: cat install.sh | bash·sh,
 # Windows: README 한 줄 명령 irm | iex(BOM 을 뗀 main 사본 install-iex.ps1)와 판 고정 iwr → -File 꼴).
 # 서버는 GitHub raw 처럼 .ps1·.sh 를 text/plain; charset=utf-8 로 내보냄(PS 5.1 irm 이 UTF-8 로 푸는 조건).
 # 실패 시험: 해시가 틀린 배치로 설치 실패(-File·iex 둘 다), Windows 받기 실패 때 옛 스크립트가 실행되지 않음.
-# 마지막으로 설치된 도구의 dry-run 과 판(RELEASE_TAG 와 같은지)을 확인한다.
-# 환경 변수: RELEASE_TAG(개발판 X.Y.Z.devN-g<sha> 또는 vX.Y.Z), ALL_WHEELS_DIR(두 OS {{ app_name }} wheel),
+# 설치된 도구의 dry-run 과 판(RELEASE_TAG 와 같은지)을 확인하고, 마지막으로 uninstall 로 지워 실행 파일·uv tool 등록이 없는지 확인한다.
+# 설치 시간: 첫 설치만 전체 설치이고 갱신·HTTP 경로는 install 의 기본 동작(우리 패키지만 --reinstall-package)이라 제3자 패키지를 다시 깔지 않는다.
+# 같은 CPU 안에서 도는 경로(x86_64 러너·aarch64 에뮬레이션 컨테이너)는 uname -m 이 고른 wheel 로 같은 시험을 한다.
+# 환경 변수: RELEASE_TAG(개발판 X.Y.Z.devN-g<sha> 또는 vX.Y.Z), ALL_WHEELS_DIR(두 OS·두 Linux CPU {{ app_name }} wheel),
 #            RUNNER_OS, RUNNER_TEMP. 의존 wheel 은 공개 배포 저장소에서 받으므로 토큰이 필요 없음
 # 아래 PowerShell 명령은 셸이 아닌 PowerShell 이 변수를 푸는 문자열이라 작은따옴표로 둠
 # shellcheck disable=SC2016
@@ -16,8 +18,10 @@ set -eu
 release=release
 mkdir -p "$release"
 cp "$ALL_WHEELS_DIR"/*.whl "$release"/
-python scripts/fetch_dist_wheels.py --platform linux --out "$release"
-python scripts/fetch_dist_wheels.py --platform windows --out "$release"
+# 의존 wheel 은 세 플랫폼 모두 같은 폴더에 둔다(폴더에 섞여 있어도 설치 스크립트가 현재 OS·CPU 용만 고르는지도 함께 시험)
+for platform in linux-x86_64 linux-arm64 windows; do
+  python scripts/fetch_dist_wheels.py --platform "$platform" --out "$release"
+done
 python scripts/fill_install_tags.py --out "$release" --tag "$RELEASE_TAG"
 ls "$release"
 # 의존 dist wheel 목록: 한 줄에 `<wheel 이름> <태그>`
@@ -184,3 +188,15 @@ expect="${expect%%-g*}"
 got=$(uv tool list | tr -d '\r' | sed -n 's/^{{ app_name }} v\([^ ]*\).*/\1/p')
 echo "설치된 {{ app_name }} 판 $got (기대 $expect)"
 [ "$got" = "$expect" ] || { echo "설치된 판 불일치: $got != $expect" >&2; exit 1; }
+
+# 제거: 한 줄 제거와 같은 스크립트를 폴더에서 실행해 프로그램이 지워지는지 확인한다(설정·데이터는 남김)
+if [ "$RUNNER_OS" = Windows ]; then
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$release/uninstall.ps1"
+else
+  sh "$release/uninstall.sh"
+fi
+if [ -e "$exe" ]; then echo "제거 뒤에도 $exe 가 남음" >&2; exit 1; fi
+if uv tool list | tr -d '\r' | grep -q '^{{ app_name }} '; then
+  echo "제거 뒤에도 uv tool 목록에 {{ app_name }} 가 남음" >&2
+  exit 1
+fi

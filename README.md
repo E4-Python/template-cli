@@ -105,7 +105,6 @@ wheel(SHA256SUMS 대조, Python 3.15) 설치 → `ruff check`·`ruff format --ch
 (서비스 반복 시험은 앱 훅으로 판정하는 게 맞아 뺀다).
 `sub` 조합은 `scripts/app_variant.py` 로 앱을 다른 모양(batch 필수 위치 인자, live 가 자체 루프·자체 상태 형식·세 인자 훅,
 서비스용 엄격 검사, 설정 파일 없을 때 환경변수 필요)으로 바꿔 conftest 를 안 고치면 해당 시험 네 개가 실패하고, `wiring_*` fixture 만 고치면 test_wiring 이 통과하는지 본다.
-CI(`.github/workflows/ci.yml`)도 같은 스크립트를 조합별 job 으로 돌린다.
 
 ## 판
 

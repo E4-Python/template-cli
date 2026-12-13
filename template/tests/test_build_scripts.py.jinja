@@ -332,20 +332,40 @@ def test_dist_deps_rejects_unpinned_or_foreign(dd: ModuleType, source: str) -> N
         dd.dist_deps(f"[tool.uv.sources]\n{source}\n")
 
 
+def test_platforms_have_linux_alias_and_both_cpus(dd: ModuleType) -> None:
+    assert set(dd.PLATFORM_SUFFIXES) == {"linux-x86_64", "linux-arm64", "windows"}
+    assert dd.PLATFORM_ALIASES == {"linux": "linux-x86_64"}
+    assert set(dd.PLATFORMS) == {"linux", "linux-x86_64", "linux-arm64", "windows"}
+    dep = dd.DistDep("a-b", "a_b", "O/r", "O/r-dist", "v1.0.0")
+    assert dep.pattern("linux") == dep.pattern("linux-x86_64")
+    assert "aarch64" in dep.pattern("linux-arm64") and "x86_64" not in dep.pattern("linux-arm64")
+
+
 def test_dist_deps_skips_non_git_sources(dd: ModuleType) -> None:
     assert dd.dist_deps('[tool.uv.sources]\nx = { path = "../x" }\n') == []
 
 
-@pytest.mark.parametrize(("platform", "name"), [("linux", LINUX_NAME), ("windows", WINDOWS_NAME)])
+ARM64_NAME = LINUX_NAME.replace("x86_64", "aarch64")
+
+
+@pytest.mark.parametrize(
+    ("platform", "name"),
+    [
+        ("linux", LINUX_NAME),
+        ("linux-x86_64", LINUX_NAME),
+        ("linux-arm64", ARM64_NAME),
+        ("windows", WINDOWS_NAME),
+    ],
+)
 def test_pick_sum_matches_release_names(
     dd: ModuleType, fw: ModuleType, platform: str, name: str
 ) -> None:
     """실제 endpoint v0.1.1 SHA256SUMS 의 파일 이름에서 플랫폼별로 정확히 하나."""
     dep = dd.DistDep("rtsp-endpoint", "rtsp_endpoint", "O/r", "O/r-dist", "v0.1.1")
-    sums = f"{'a' * 64}  {WINDOWS_NAME}\n{'b' * 64}  {LINUX_NAME}\n"
+    sums = f"{'a' * 64}  {WINDOWS_NAME}\n{'b' * 64}  {LINUX_NAME}\n{'c' * 64}  {ARM64_NAME}\n"
     digest, picked = fw.pick_sum(sums, dep.pattern(platform))
     assert picked == name
-    assert digest == ("a" if platform == "windows" else "b") * 64
+    assert digest == {WINDOWS_NAME: "a", LINUX_NAME: "b", ARM64_NAME: "c"}[name] * 64
     with pytest.raises(LookupError):
         fw.pick_sum("", dep.pattern(platform))
 

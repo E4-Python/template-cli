@@ -13,6 +13,7 @@ import os
 import platform
 import shutil
 import subprocess
+import tempfile
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -82,14 +83,20 @@ def _run(base: str) -> subprocess.CompletedProcess[str]:
     for name, wheel in DEPS:
         script = script.replace(f"__TAG_{name}__", TAG)
         env[f"{wheel.upper()}_DIST_URL"] = f"{base}/{wheel}"
-    done = subprocess.run(
-        ["sh"],
-        input=script.encode(),
-        capture_output=True,
-        env=env,
-        timeout=60,
-        check=False,
-    )
+    # wheel 이름이 x86_64 이므로 어느 CPU 호스트에서나 uname -m 을 x86_64 로 둠
+    with tempfile.TemporaryDirectory() as fakebin:
+        uname = Path(fakebin) / "uname"
+        uname.write_text(FAKE_UNAME, encoding="utf-8", newline="\n")
+        uname.chmod(0o755)
+        env["PATH"] = f"{fakebin}:{env.get('PATH', '/usr/bin:/bin')}"
+        done = subprocess.run(
+            ["sh"],
+            input=script.encode(),
+            capture_output=True,
+            env=env,
+            timeout=60,
+            check=False,
+        )
     return subprocess.CompletedProcess(
         done.args,
         done.returncode,
@@ -200,6 +207,14 @@ esac
 exit 0
 """
 FAKE_SYSTEMCTL = "#!/bin/sh\nexit 0\n"
+# uname -m 만 시험용 값(FAKE_UNAME_M, 기본 x86_64)으로 바꿔 CPU 별 wheel 선택을 시험
+FAKE_UNAME = """#!/bin/sh
+case "$1" in
+  -s) echo Linux ;;
+  -m) echo "${FAKE_UNAME_M:-x86_64}" ;;
+  *) exec /usr/bin/uname "$@" ;;
+esac
+"""
 
 
 class InstallEnv:
@@ -222,7 +237,7 @@ class InstallEnv:
         (self.folder / "install.sh").write_text(script, encoding="utf-8", newline="\n")
         for wheel in ("{{ app_name | replace('-', '_') }}", *(w for _, w in DEPS)):
             (self.folder / _dep_wheel(wheel)).write_bytes(b"wheel")
-        for name, body in (("uv", FAKE_UV), ("systemctl", FAKE_SYSTEMCTL)):
+        for name, body in (("uv", FAKE_UV), ("systemctl", FAKE_SYSTEMCTL), ("uname", FAKE_UNAME)):
             path = self.fakebin / name
             path.write_text(body, encoding="utf-8", newline="\n")
             path.chmod(0o755)
@@ -362,3 +377,50 @@ def test_first_install_judged_before_uv_tool_install(inst: InstallEnv) -> None:
     assert (inst.toolbin / APP).exists()
     assert inst.calls("APPRUN init") == 1
 {%- endif %}
+
+
+# ---- CPU 별 wheel 선택(uname -m): 같은 폴더에 두 CPU wheel 이 섞여 있어도 맞는 것을 고름
+
+AARCH64_TAGS = "manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64"
+
+
+def _aarch64_wheel(wheel: str) -> str:
+    return f"{wheel}-1.0.0-cp315-cp315-{AARCH64_TAGS}.whl"
+
+
+def _our_wheels() -> list[str]:
+    return ["{{ app_name | replace('-', '_') }}", *(w for _, w in DEPS)]
+
+
+@pytest.mark.parametrize(
+    ("machine", "want", "other"),
+    [("x86_64", _dep_wheel, _aarch64_wheel), ("aarch64", _aarch64_wheel, _dep_wheel)],
+)
+def test_mixed_folder_picks_wheels_of_current_cpu(
+    inst: InstallEnv, machine: str, want: object, other: object
+) -> None:
+    for wheel in _our_wheels():
+        (inst.folder / _aarch64_wheel(wheel)).write_bytes(b"wheel")
+    result = inst.run(FAKE_UNAME_M=machine)
+    assert result.returncode == 0, result.stderr
+    installed = " ".join(inst.install_line())
+    for wheel in _our_wheels():
+        assert want(wheel) in installed  # type: ignore[operator]
+        assert other(wheel) not in installed  # type: ignore[operator]
+
+
+def test_aarch64_with_only_x86_64_wheels_fails_instead_of_installing_wrong_cpu(
+    inst: InstallEnv,
+) -> None:
+    """폴더에 맞는 CPU wheel 이 없으면 다른 CPU 것을 쓰지 않고(받기로 넘어가 설치 실패) 종료 1."""
+    result = inst.run(FAKE_UNAME_M="aarch64", **{f"{ENV_PREFIX}_DIST_URL": "http://127.0.0.1:9"})
+    assert result.returncode == 1
+    assert _dep_wheel("{{ app_name | replace('-', '_') }}") not in " ".join(inst.install_line())
+
+
+@pytest.mark.parametrize("machine", ["armv7l", "i686", "riscv64"])
+def test_other_cpus_are_not_supported(inst: InstallEnv, machine: str) -> None:
+    result = inst.run(FAKE_UNAME_M=machine)
+    assert result.returncode == 1
+    assert "지원하지 않는 플랫폼" in result.stderr and "x86_64·aarch64" in result.stderr
+    assert not inst.install_line()

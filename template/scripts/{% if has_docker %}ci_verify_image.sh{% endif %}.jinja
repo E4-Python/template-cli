@@ -1,30 +1,41 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2086
 # docker-image 재사용 워크플로의 verify_command 훅(push 전 이미지 검증).
 # 사용: bash scripts/ci_verify_image.sh <이미지 태그> <기대 파이썬 판>
+# 환경 변수 IMAGE_PLATFORM(linux/amd64·linux/arm64, 공용 워크플로가 플랫폼마다 한 번씩 넣음): 있으면 그 플랫폼으로 실행하고
+# .so 의 ELF CPU 도 그 플랫폼과 같은지 본다(다른 CPU 는 에뮬레이션 실행, nm 은 호스트 CPU 파일에만 씀).
 # 비 root·소스 누출·심볼·docstring·기동·패키지 판을 확인하고 하나라도 어긋나면 1 로 끝난다(push 하지 않음).
 set -eu
 
 image=$1
 expect=$2
+plat=${IMAGE_PLATFORM:-}
+case "$plat" in
+  linux/arm64) want_machine=AArch64 ;;
+  linux/amd64) want_machine='Advanced Micro Devices X86-64' ;;
+  *) want_machine= ;;
+esac
+# docker run·create 에 붙일 플랫폼 인자(비면 없음)
+pf=${plat:+--platform $plat}
 site=/opt/venv/lib/python3.15/site-packages
 # .so 로만 들어가야 하는 패키지(프로그램 + 비공개 라이브러리 {{ dist_deps | map(attribute='name') | join('·') }})
 pkgs="{{ package_name }} {{ dist_deps | map(attribute='name') | map('replace', '-', '_') | join(' ') }}"
 
 # 비 root 로 실행되는지
-uid=$(docker run --rm --entrypoint id "$image" -u)
+uid=$(docker run --rm $pf --entrypoint id "$image" -u)
 echo "실행 UID=$uid"
 [ "$uid" != "0" ] || { echo "root 로 실행됨" >&2; exit 1; }
 
 for pkg in $pkgs; do
-  leaked=$(docker run --rm --entrypoint sh "$image" -c \
+  leaked=$(docker run --rm $pf --entrypoint sh "$image" -c \
     'find "$1" -type f \( -name "*.py" -o -name "*.c" -o -name "*.pyc" -o -name "*.pyi" \) -print' _ "$site/$pkg")
   if [ -n "$leaked" ]; then echo "소스 누출: $leaked" >&2; exit 1; fi
-  n=$(docker run --rm --entrypoint sh "$image" -c 'ls "$1"/*.so | wc -l' _ "$site/$pkg")
+  n=$(docker run --rm $pf --entrypoint sh "$image" -c 'ls "$1"/*.so | wc -l' _ "$site/$pkg")
   echo "$pkg 확장 모듈 ${n}개"
   [ "$n" -gt 0 ]
 done
 # git 의존성 설치 출처(비공개 저장소 주소, direct_url.json)가 남지 않아야 함
-origin=$(docker run --rm --entrypoint sh "$image" -c \
+origin=$(docker run --rm $pf --entrypoint sh "$image" -c \
   'grep -r -l -F{% for d in dist_deps %} -e "{{ d.repo }}"{% endfor %} /opt/venv || true')
 if [ -n "$origin" ]; then echo "비공개 저장소 주소 남음: $origin" >&2; exit 1; fi
 
@@ -34,16 +45,24 @@ if ! command -v readelf >/dev/null || ! command -v nm >/dev/null; then
   sudo apt-get update -q
   sudo apt-get install -y -q --no-install-recommends binutils
 fi
-cid=$(docker create "$image")
+cid=$(docker create $pf "$image")
 work=$(mktemp -d)
 for pkg in $pkgs; do docker cp "$cid:$site/$pkg" "$work/$pkg"; done
 docker rm "$cid" >/dev/null
 fail=0
 for so in "$work"/*/*.so; do
   if readelf -S "$so" | grep -qE '\.symtab|\.debug_'; then echo "심볼·디버그 섹션 남음: $so" >&2; fail=1; fi
-  # nm 은 심볼이 없으면 stderr 로 알리고 0 으로 끝난다
-  out=$(nm "$so" 2>&1 || true)
-  case "$out" in *"no symbols"*) ;; *) echo "nm 심볼 남음: $so" >&2; fail=1 ;; esac
+  machine=$(LC_ALL=C readelf -h "$so" | sed -n 's/^ *Machine: *//p')
+  if [ -n "$want_machine" ] && [ "$machine" != "$want_machine" ]; then
+    echo "ELF CPU 불일치: $so $machine != $want_machine" >&2; fail=1
+  fi
+  # nm 은 호스트와 같은 CPU 의 파일만 읽으므로 그때만 본다(심볼이 없으면 stderr 로 알리고 0 으로 끝남). 다른 CPU 는 위 readelf 검사만
+  case "$machine:$(uname -m)" in
+    *X86-64:x86_64 | AArch64:aarch64)
+      out=$(nm "$so" 2>&1 || true)
+      case "$out" in *"no symbols"*) ;; *) echo "nm 심볼 남음: $so" >&2; fail=1 ;; esac
+      ;;
+  esac
 done
 # 원본 docstring 의 특징 문장(e4cli cli.py, src/{{ package_name }}/cli.py)
 # --- 앱 고유: 앱·의존 라이브러리 docstring 의 특징 문장 ---
@@ -55,13 +74,13 @@ rm -rf "$work"
 [ "$fail" -eq 0 ] || exit 1
 
 # 기동 시험
-docker run --rm "$image" --help >/dev/null
+docker run --rm $pf "$image" --help >/dev/null
 # --- 앱 고유: 이미지 기동 스모크 ---
-docker run --rm "$image" {% if run_command %}{{ run_command }} {% endif %}--dry-run >/dev/null
+docker run --rm $pf "$image" {% if run_command %}{{ run_command }} {% endif %}--dry-run >/dev/null
 # --- 앱 고유 끝 ---
 
 # 이미지 안 패키지 판이 계산한 판과 같아야 함(.git 없이 빌드하므로 build-arg 가 반영됐는지 확인)
-got=$(docker run --rm --entrypoint python "$image" -c \
+got=$(docker run --rm $pf --entrypoint python "$image" -c \
   'from importlib.metadata import version; print(version("{{ app_name }}"))')
 echo "{{ app_name }} 판 $got (기대 $expect)"
 [ "$got" = "$expect" ] || { echo "이미지 안 {{ app_name }} 판 불일치: $got != $expect" >&2; exit 1; }

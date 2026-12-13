@@ -8,14 +8,19 @@
 # (한글 문서·내장 셸 스크립트의 긴 줄 허용)
 """오프라인 설치 확인(CI 용, 표준 라이브러리만 씀, Linux·Windows 공용).
 
-공개 dist Release 의 첨부로 로컬 미러를 만들고(--overlay 면 브랜치의 래퍼·download.py 를 덮거나 더함),
-download.py 로 오프라인 묶음을 만들어 인터넷을 끊은 환경에서 설치 래퍼를 돈다.
+공개 dist Release 의 첨부로 로컬 미러를 만들고(--overlay 면 브랜치의 setup·uninstall·download.py·install 을 덮거나 더함),
+download.py 로 오프라인 묶음(맨 위 setup·uninstall, 나머지는 files/ 아래)을 만들어 인터넷을 끊은 환경에서 setup 을 돈다.
 
 - Linux: docker --network none(digest 고정한 almalinux:8, glibc 2.28 하한) 안에서 래퍼 실행
 - Windows: 프로그램별 나가는 연결 차단 방화벽 규칙(Group e4-offline-check, 러너는 관리자) + 닫힌 프록시.
   설치는 격리한 사용자 폴더에서만 돈다(러너에 남은 설치로 헛통과하지 않게)
 - 확인: 첫 설치 종료 0·"이미 설치됨" 없음·-v, 같은 묶음 재실행의 uv 해시 유지·"이미 설치됨",
-  --force 종료 0, 격리 폴더 Python 3.15 한 개, 앱 고유 추가 확인(환경변수 OFFLINE_EXTRA_CHECK, 도구 venv 의 python -c)
+  --force 종료 0, 격리 폴더 Python 3.15 한 개, 앱 고유 추가 확인(환경변수 OFFLINE_EXTRA_CHECK, 도구 venv 의 python -c),
+  재설치 뒤 묶음의 uninstall 을 돌려 종료 0·실행 파일과 도구 폴더 삭제 확인
+- Windows 는 위에 더해 scripts/*.ps1 전부를 PowerShell 5.1 파서(Parser::ParseFile)로 문법 검사하고,
+  서비스가 있는 프로그램이면 `background start` 로 띄운 채 uninstall.ps1 을 돌려 프로세스 0개·프로그램 삭제·종료 0 을 본다.
+  이어 죽은 service-*.run.json 기록을 둔 채 uninstall.ps1 을 다시 돌려 관리자면 종료 0·기록 정리,
+  일반 권한이면 종료 1·기록 유지인지 본다(러너 권한에 맞는 쪽만 맞으면 통과)
 - 미러·묶음·격리 폴더는 RUNNER_TEMP(없으면 작업 폴더) 아래 둔다(ARC dind 는 그 폴더 기준으로 마운트)
 - 결과는 stdout JSON, 진행·오류는 stderr. 종료 코드 0 성공, 1 실패, 2 사용법 오류
 
@@ -45,6 +50,7 @@ from pathlib import Path
 APP = "{{ app_name }}"
 DIST_REPO = "{{ dist_repo }}"
 DIST_URL_ENV = "{{ env_prefix }}_DIST_URL"
+HAS_SERVICE = {{ 'True' if has_service else 'False' }}
 {%- raw %}
 RELEASES_LATEST = "https://github.com/{repo}/releases/latest"
 RELEASE_DOWNLOAD = "https://github.com/{repo}/releases/download"
@@ -186,7 +192,11 @@ def section(output: str, start: str, end: str) -> str:
 def parse_report(output: str) -> Report:
     """표지 줄(`RC_*=`·`UV_HASH_*=`·`PY_COUNT=`·`BLOCK_*=`)과 구간 본문을 모음."""
     codes = dict(
-        re.findall(r"^((?:RC|UV_HASH|PY_COUNT|BLOCK|DATA)[A-Z_0-9]*)=(\S*)\s*$", output, re.M)
+        re.findall(
+            r"^((?:RC|UV_HASH|PY_COUNT|BLOCK|DATA|UNINSTALL|PROC|ADMIN|GHOST|PS_PARSE)[A-Z_0-9]*)=(\S*)\s*$",
+            output,
+            re.M,
+        )
     )
     return Report(
         first=section(output, "first install", "RC_FIRST"),
@@ -196,8 +206,10 @@ def parse_report(output: str) -> Report:
     )
 
 
-def verify_report(report: Report, want_extra: bool, want_data: bool = False) -> list[str]:
-    """확인 항목별 실패 사유 목록(비면 통과)."""
+def verify_report(
+    report: Report, want_extra: bool, want_data: bool = False, want_service: bool = False
+) -> list[str]:
+    """확인 항목별 실패 사유 목록(비면 통과). want_service 는 Windows 서비스 시나리오(background start·죽은 기록) 판정."""
     errors: list[str] = []
     codes = report.codes
     blocks = {k: v for k, v in codes.items() if k.startswith("BLOCK")}
@@ -211,6 +223,7 @@ def verify_report(report: Report, want_extra: bool, want_data: bool = False) -> 
         ("RC_VERSION", f"{APP} -v"),
         ("RC_SECOND", "재실행"),
         ("RC_FORCE", "--force"),
+        ("RC_UNINSTALL", "제거(uninstall)"),
     ):
         if codes.get(key) != "0":
             errors.append(f"{label} 종료 코드 {codes.get(key)!r}(0 이어야 함)")
@@ -231,7 +244,62 @@ def verify_report(report: Report, want_extra: bool, want_data: bool = False) -> 
         )
     if want_extra and codes.get("RC_EXTRA") != "0":
         errors.append(f"앱 고유 추가 확인 종료 코드 {codes.get('RC_EXTRA')!r}")
+    if codes.get("UNINSTALL_GONE") != "1":
+        errors.append(
+            f"제거 뒤에도 실행 파일·도구 폴더가 남음(UNINSTALL_GONE={codes.get('UNINSTALL_GONE')!r})"
+        )
+    if want_service:
+        errors += verify_service_report(codes)
     return errors
+
+
+def verify_service_report(codes: dict[str, str]) -> list[str]:
+    """Windows 서비스 시나리오 판정: 띄운 프로세스가 제거 뒤 0개, 죽은 기록은 권한에 맞게 처리."""
+    errors: list[str] = []
+    if codes.get("RC_BGSTART") != "0":
+        errors.append(f"background start 종료 코드 {codes.get('RC_BGSTART')!r}(0 이어야 함)")
+    if codes.get("PROC_LEFT") != "0":
+        errors.append(
+            f"제거 뒤에도 프로그램 프로세스 {codes.get('PROC_LEFT')!r}개가 남음(0개여야 함)"
+        )
+    admin = codes.get("ADMIN")
+    rc, left = codes.get("RC_GHOST"), codes.get("GHOST_LEFT")
+    if admin == "1" and not (rc == "0" and left == "0"):
+        errors.append(
+            f"관리자인데 죽은 서비스 기록 처리가 다름(종료 {rc!r}, 기록 남음 {left!r}: 0·0 이어야 함)"
+        )
+    elif admin == "0" and not (rc == "1" and left == "1"):
+        errors.append(
+            f"일반 권한인데 죽은 서비스 기록 처리가 다름(종료 {rc!r}, 기록 남음 {left!r}: 1·1 이어야 함)"
+        )
+    elif admin not in ("0", "1"):
+        errors.append(f"관리자 여부 표지(ADMIN)가 없음: {admin!r}")
+    return errors
+
+
+def ps_parse_command(directory: Path) -> str:
+    """폴더의 *.ps1 전부를 PowerShell 5.1 파서로 문법 검사하는 명령. 오류마다 `이름:줄: 메시지` 를 찍음."""
+    return (
+        f"Get-ChildItem -LiteralPath '{directory}' -Filter *.ps1 -File | ForEach-Object "
+        "{ "
+        "$t = $null; $e = $null; "
+        "[void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$t, [ref]$e); "
+        "foreach ($x in $e) { Write-Output ($_.Name + ':' + $x.Extent.StartLineNumber + ': ' + $x.Message) } "
+        "}"
+    )
+
+
+def check_ps1_syntax(directory: Path) -> list[str]:
+    """scripts/*.ps1 문법 오류 목록(PowerShell 5.1 파서, 비면 통과)."""
+    names = sorted(p.name for p in directory.glob("*.ps1"))
+    if not names:
+        return [f"{directory} 에 ps1 파일이 없음"]
+    proc = powershell(ps_parse_command(directory))
+    if proc.returncode != 0:
+        return [f"ps1 문법 검사 실행 실패: {proc.stderr.strip() or proc.stdout.strip()}"]
+    problems = [line for line in proc.stdout.splitlines() if line.strip()]
+    log(f"ps1 문법 검사(PowerShell 5.1 파서): {len(names)}개 파일, 오류 {len(problems)}개")
+    return [f"ps1 문법 오류 {line}" for line in problems]
 
 
 def strip_uv_from_path(path_value: str, names: tuple[str, ...]) -> str:
@@ -351,6 +419,11 @@ if [ -n "${EXTRA:-}" ]; then
   echo "== extra check"
   "$("$uvbin" tool dir)/$APP/bin/python" -c "$EXTRA" 2>&1; echo "RC_EXTRA=$?"
 fi
+# 재설치(--force) 뒤 제거: 묶음 맨 위의 uninstall.sh 로 지우고 실행 파일·도구 폴더가 없는지 본다
+echo "== uninstall"
+tooldir=$("$uvbin" tool dir)/$APP
+sh uninstall.sh 2>&1; echo "RC_UNINSTALL=$?"
+if [ -e "$HOME/.local/bin/$APP" ] || [ -e "$tooldir" ]; then echo "UNINSTALL_GONE=0"; else echo "UNINSTALL_GONE=1"; fi
 """
 
 
@@ -439,6 +512,34 @@ if ($env:OC_EXTRA) {
     & (Join-Path $env:UV_TOOL_DIR "$App\Scripts\python.exe") -c $env:OC_EXTRA 2>&1 | ForEach-Object { "$_" }
     Write-Output "RC_EXTRA=$LASTEXITCODE"
 }
+# 재설치(-Force) 뒤 제거: 서비스가 있는 프로그램은 background start 로 띄운 채 묶음 맨 위의 uninstall.ps1 을 돌린다
+Write-Output '== uninstall'
+$toolDir = Join-Path $env:UV_TOOL_DIR $App
+$exePath = Join-Path $env:UV_TOOL_BIN_DIR "$App.exe"
+if ($env:OC_SERVICE -eq '1') {
+    & $exePath background start 2>&1 | ForEach-Object { "$_" }
+    Write-Output "RC_BGSTART=$LASTEXITCODE"
+    Start-Sleep -Seconds 3
+}
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $B 'uninstall.ps1') 2>&1 | ForEach-Object { "$_" }
+Write-Output "RC_UNINSTALL=$LASTEXITCODE"
+$gone = (-not (Test-Path -LiteralPath $toolDir)) -and (-not (Test-Path -LiteralPath $exePath))
+Write-Output "UNINSTALL_GONE=$(if ($gone) { 1 } else { 0 })"
+# 도구 폴더 아래 실행 파일로 도는 프로세스(제거 뒤 0개여야 함)
+$left = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($toolDir, [StringComparison]::OrdinalIgnoreCase) } catch { $false } }).Count
+Write-Output "PROC_LEFT=$left"
+if ($env:OC_SERVICE -eq '1') {
+    # 죽은 서비스 기록(없는 pid)을 둔 채 uninstall.ps1 을 다시: 관리자면 종료 0·기록 정리, 일반 권한이면 종료 1·기록 유지
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    Write-Output "ADMIN=$(if ($isAdmin) { 1 } else { 0 })"
+    $stateDir = Join-Path $env:LOCALAPPDATA $App
+    New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+    $ghost = Join-Path $stateDir 'service-ghost.run.json'
+    '{"pid": 2147480000, "started": 1}' | Set-Content -LiteralPath $ghost -Encoding UTF8
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $B 'uninstall.ps1') 2>&1 | ForEach-Object { "$_" }
+    Write-Output "RC_GHOST=$LASTEXITCODE"
+    Write-Output "GHOST_LEFT=$(if (Test-Path -LiteralPath $ghost) { 1 } else { 0 })"
+}
 """
 
 
@@ -494,12 +595,12 @@ def remove_rules() -> None:
 
 def check_vc_redist(bundle: Path) -> list[str]:
     """묶음의 vc_redist: SHA256SUMS 해시와 Authenticode(Valid·서명자 Microsoft) 확인."""
-    exe = bundle / "vcredist" / "vc_redist.x64.exe"
+    exe = bundle / "files" / "vcredist" / "vc_redist.x64.exe"
     if not exe.is_file():
         return []
     errors = []
     want = parse_sums((bundle / "SHA256SUMS").read_text(encoding="utf-8")).get(
-        "vcredist/vc_redist.x64.exe"
+        "files/vcredist/vc_redist.x64.exe"
     )
     got = hashlib.sha256(exe.read_bytes()).hexdigest()
     if got != want:
@@ -532,11 +633,12 @@ def run_windows(bundle: Path, work: Path, extra: str) -> tuple[str, list[str]]:
         "UV_PYTHON_INSTALL_DIR": str(dirs["pyinst"]), "UV_PYTHON_BIN_DIR": str(dirs["pybin"]),
         "UV_CACHE_DIR": str(dirs["cache"]), "UV_NO_MODIFY_PATH": "1",
         "HTTP_PROXY": CLOSED_PROXY, "HTTPS_PROXY": CLOSED_PROXY, "ALL_PROXY": CLOSED_PROXY,
-        "OC_APP": APP, "OC_BUNDLE": str(bundle), "OC_EXTRA": extra,
+        "OC_APP": APP, "OC_BUNDLE": str(bundle), "OC_EXTRA": extra, "OC_SERVICE": "1" if HAS_SERVICE else "0",
     }  # fmt: skip
     env = ps51_env(env)
     env["PATH"] = strip_uv_from_path(env.get("PATH", ""), ("uv.exe",))
     errors: list[str] = []
+    errors += check_ps1_syntax(ROOT / "scripts")
     errors += check_vc_redist(bundle)
     log(
         f"러너 VC++ 런타임 DLL 셋({', '.join(VC_DLLS)}): {'있음' if vc_runtime_present() else '없음'}"
@@ -545,7 +647,7 @@ def run_windows(bundle: Path, work: Path, extra: str) -> tuple[str, list[str]]:
     programs = [
         sys32 / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
         sys32 / "SysWOW64" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
-        bundle / "uv" / "uv.exe",
+        bundle / "files" / "uv" / "uv.exe",
         dirs["home"] / ".local" / "bin" / "uv.exe",
     ]
     pwsh = shutil.which("pwsh")
@@ -573,7 +675,7 @@ def run_windows(bundle: Path, work: Path, extra: str) -> tuple[str, list[str]]:
     present = vc_runtime_present()
     log(f"설치 뒤 VC++ 런타임 DLL 셋: {'있음' if present else '없음'}")
     if extra and not present:
-        has_redist = (bundle / "vcredist" / "vc_redist.x64.exe").is_file()
+        has_redist = (bundle / "files" / "vcredist" / "vc_redist.x64.exe").is_file()
         errors.append(
             "러너에 VC++ 런타임이 없고 "
             + ("래퍼의 설치가 반영되지 않음" if has_redist else "묶음에도 vc_redist 가 없음")
@@ -630,7 +732,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             output, extra_errors = run_windows(bundle, work, extra)
         errors = (
-            verify_report(parse_report(output), bool(extra), (bundle / "data").is_dir())
+            verify_report(
+                parse_report(output),
+                bool(extra),
+                (bundle / "files" / "data").is_dir(),
+                want_service=HAS_SERVICE and args.os_name == "windows",
+            )
             + extra_errors
         )
     except (CheckError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:

@@ -227,9 +227,13 @@ def test_ps1_uv_missing_checks_default_tool_dir() -> None:
 def test_ps1_service_record_rule_depends_on_admin() -> None:
     text = _ps1("uninstall.ps1")
     assert "WindowsBuiltInRole]::Administrator" in text
-    # 일반 권한: 기록(생사 무관)+작업 0개면 실패 / 관리자: 살아 있을 때만 실패, 죽은 기록은 정리
-    assert "if (-not $isAdmin)" in text and "$serviceRecords.Count -gt 0" in text
+    # 일반 권한: 보이는 작업에 없는 기록(생사 무관)이 있으면 실패
+    # 관리자: 살아 있을 때만 실패, 죽은 기록은 정리
+    assert "if (-not $isAdmin)" in text and "$orphanRecords.Count -gt 0" in text
     assert "죽은 서비스 기록 정리" in text
+    # 작업이 일부만 보여도 이름이 목록에 없는 기록을 가려냄(작업 0개일 때만 보지 않음)
+    assert "-notin $visibleNames" in text
+    assert "$tasks.Count -eq 0 -and $serviceRecords" not in text
 
 
 def test_ps1_stop_checks_real_process_not_only_task_state() -> None:

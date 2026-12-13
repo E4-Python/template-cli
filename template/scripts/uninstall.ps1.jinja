@@ -5,7 +5,8 @@
 {%- if has_service %}
 # - 서비스: 작업 스케줄러 폴더 \{{ app_name }}\ 의 작업 전체(`--name` 으로 등록한 것 포함)를 정지 표지 → 30초 대기 → 시간 초과 때만 강제 종료한 뒤 등록 해제.
 #   예약 작업 조회·해제 예외는 삼키지 않고 "관리자 PowerShell 에서 다시 실행" 안내와 함께 종료 코드 1 로 끝내며 프로그램은 지우지 않음.
-#   상태 폴더에 service-*.run.json 기록이 있는데 작업이 하나도 안 보이면(관리자가 아니면 기록만으로, 관리자면 살아 있는 프로세스가 있을 때만 실패하고 죽은 기록은 정리)(권한 때문에 조회가 비어 보일 수 있음) 같은 방식으로 종료 1.
+#   상태 폴더의 service-<이름>.run.json 마다 보이는 작업 목록에 그 이름이 없으면(작업이 하나도 안 보이는 경우와 일부만 보이는 경우 모두, 권한 때문에 조회가 가려질 수 있음)
+#   같은 규칙으로 처리: 관리자가 아니면 프로세스가 살았든 죽었든 실패, 관리자면 프로세스가 살아 있을 때만 실패하고 죽은 기록은 정리. 실패하면 종료 코드 1.
 #   정상 해제 뒤 남은 service-*.log 만 있는 것은 기록으로 치지 않음
 # - 백그라운드 실행(`{{ app_name }} background start`): 상태 폴더의 background-*.json 의 pid 와 시작 시각(FILETIME)이 모두 맞는 프로세스만
 #   정지 표지 → 30초 대기 → 시간 초과 때만 프로세스 트리 강제 종료(시작 시각이 다르면 재사용된 pid 라 건드리지 않음)
@@ -128,17 +129,20 @@
         # (정전·강제 종료 뒤에는 프로세스가 죽은 기록만 남을 수 있음)
         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         $serviceRecords = @(Get-ChildItem -LiteralPath $StateDir -Filter 'service-*.run.json' -File -ErrorAction SilentlyContinue)
-        $liveServiceRecords = @($serviceRecords | Where-Object { Test-RecAlive (Read-Record $_.FullName) })
-        if (-not $queryFailed -and $tasks.Count -eq 0 -and $serviceRecords.Count -gt 0) {
+        # 보이는 작업 목록에 이름이 없는 기록(고아 기록)만 따로 본다: 작업이 일부만 보여도 나머지 기록을 놓치지 않음
+        $visibleNames = @($tasks | ForEach-Object { $_.TaskName })
+        $orphanRecords = @($serviceRecords | Where-Object { ($_.Name -replace '^service-', '' -replace '\.run\.json$', '') -notin $visibleNames })
+        $liveOrphans = @($orphanRecords | Where-Object { Test-RecAlive (Read-Record $_.FullName) })
+        if (-not $queryFailed -and $orphanRecords.Count -gt 0) {
             if (-not $isAdmin) {
                 # 일반 권한이면 작업이 가려져 안 보일 수 있으므로 기록(생사 무관)이 있으면 실패
-                Add-Failure "서비스 실행 기록($($serviceRecords.Count) 개)은 있는데 예약 작업이 보이지 않음(권한 부족일 수 있음): $adminHint"
-            } elseif ($liveServiceRecords.Count -gt 0) {
-                Add-Failure "서비스 프로세스($($liveServiceRecords.Count) 개)가 실행 중인데 예약 작업이 보이지 않음: 작업 스케줄러 폴더 $TaskPath 확인"
+                Add-Failure "서비스 실행 기록($($orphanRecords.Count) 개)은 있는데 그 이름의 예약 작업이 보이지 않음(권한 부족일 수 있음): $adminHint"
+            } elseif ($liveOrphans.Count -gt 0) {
+                Add-Failure "서비스 프로세스($($liveOrphans.Count) 개)가 실행 중인데 그 이름의 예약 작업이 보이지 않음: 작업 스케줄러 폴더 $TaskPath 확인"
             } else {
-                # 관리자인데 작업이 없고 프로세스도 죽어 있음: 남은 죽은 기록만 정리하고 진행
-                foreach ($rf in $serviceRecords) { Remove-Item -LiteralPath $rf.FullName -ErrorAction SilentlyContinue }
-                Note "죽은 서비스 기록 정리: $($serviceRecords.Count) 개"
+                # 관리자인데 그 이름의 작업이 없고 프로세스도 죽어 있음: 남은 죽은 기록만 정리하고 진행
+                foreach ($rf in $orphanRecords) { Remove-Item -LiteralPath $rf.FullName -ErrorAction SilentlyContinue }
+                Note "죽은 서비스 기록 정리: $($orphanRecords.Count) 개"
             }
         }
         foreach ($task in $tasks) {
@@ -175,7 +179,7 @@
                 Add-Failure "서비스 해제 실패: $TaskPath$name ($($_.Exception.Message.Trim())): $adminHint"
             }
         }
-        if ($tasks.Count -eq 0 -and -not $queryFailed -and $liveServiceRecords.Count -eq 0) { Note '등록된 서비스 없음' }
+        if ($tasks.Count -eq 0 -and -not $queryFailed -and $orphanRecords.Count -eq 0) { Note '등록된 서비스 없음' }
 
         # 2) 백그라운드 실행: 띄운 프로세스(background-<이름>.json)와 실제 실행 프로세스(.run.json)를 모두 봄
         #    (Windows venv python 은 둘이 다른 프로세스일 수 있음). 각 기록의 pid 와 시작 시각이 맞는 프로세스만 정지

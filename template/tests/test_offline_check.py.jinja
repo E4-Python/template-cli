@@ -139,6 +139,16 @@ RC_FORCE=0
 PY_COUNT=1
 == extra check
 RC_EXTRA=0
+== uninstall
+RC_UNINSTALL=0
+UNINSTALL_GONE=1
+"""
+
+SERVICE = """RC_BGSTART=0
+PROC_LEFT=0
+ADMIN=1
+RC_GHOST=0
+GHOST_LEFT=0
 """
 
 
@@ -155,6 +165,8 @@ def test_good_report_passes(oc: ModuleType) -> None:
         ("UV_HASH_2=abc", "UV_HASH_2=def", "uv 해시가 바뀜"),
         ("PY_COUNT=1", "PY_COUNT=2", "Python 3.15 설치가 '2'개"),
         ("RC_EXTRA=0", "RC_EXTRA=1", "추가 확인"),
+        ("RC_UNINSTALL=0", "RC_UNINSTALL=1", "제거(uninstall) 종료 코드"),
+        ("UNINSTALL_GONE=1", "UNINSTALL_GONE=0", "제거 뒤에도"),
         ("이미 설치됨: " + APP, "건너뜀: " + APP, "재실행 로그"),
     ],
 )
@@ -174,9 +186,42 @@ def test_extra_not_required_when_unset(oc: ModuleType) -> None:
 
 
 def test_windows_script_has_bom_free_markers_and_firewall_group(oc: ModuleType) -> None:
-    for marker in ("BLOCK_WEB", "BLOCK_UV", "RC_FIRST", "RC_FORCE", "PY_COUNT", "UV_HASH_2"):
+    for marker in (
+        "BLOCK_WEB", "BLOCK_UV", "RC_FIRST", "RC_FORCE", "PY_COUNT", "UV_HASH_2",
+        "RC_UNINSTALL", "UNINSTALL_GONE", "PROC_LEFT", "RC_GHOST", "GHOST_LEFT", "ADMIN=",
+    ):  # fmt: skip
         assert marker in oc.WINDOWS_SCRIPT, marker
     assert oc.FIREWALL_GROUP == "e4-offline-check"
+
+
+def test_windows_script_blocks_and_checks_with_bundle_files_uv(oc: ModuleType) -> None:
+    """차단 확인 명령은 files\\uv\\uv.exe(묶음 배치), 제거는 묶음 맨 위의 uninstall.ps1."""
+    assert "files\\uv\\uv.exe" in oc.WINDOWS_SCRIPT
+    assert "'uninstall.ps1'" in oc.WINDOWS_SCRIPT
+    assert "'setup.ps1'" in oc.WINDOWS_SCRIPT
+
+
+def test_overlay_scripts_cover_setup_and_uninstall(oc: ModuleType) -> None:
+    assert {"setup.sh", "setup.ps1", "uninstall.sh", "uninstall.ps1"} <= set(oc.OVERLAY_SCRIPTS)
+
+
+def test_ps_parse_command_uses_ps51_parser_on_every_ps1(oc: ModuleType, tmp_path: Path) -> None:
+    command = oc.ps_parse_command(tmp_path)
+    assert "[System.Management.Automation.Language.Parser]::ParseFile" in command
+    assert "-Filter *.ps1" in command and str(tmp_path) in command
+
+
+def test_service_report_follows_admin(oc: ModuleType) -> None:
+    ok = oc.parse_report(SERVICE).codes
+    assert oc.verify_service_report(ok) == []
+    non_admin = {**ok, "ADMIN": "0", "RC_GHOST": "1", "GHOST_LEFT": "1"}
+    assert oc.verify_service_report(non_admin) == []
+    # 관리자인데 일반 권한처럼 끝났거나, 반대면 실패
+    assert oc.verify_service_report({**ok, "RC_GHOST": "1", "GHOST_LEFT": "1"})
+    assert oc.verify_service_report({**non_admin, "RC_GHOST": "0", "GHOST_LEFT": "0"})
+    assert oc.verify_service_report({**ok, "PROC_LEFT": "1"})
+    assert oc.verify_service_report({**ok, "RC_BGSTART": "1"})
+    assert oc.verify_service_report({k: v for k, v in ok.items() if k != "ADMIN"})
 
 
 def test_data_ok_required_only_when_bundle_has_data(oc: ModuleType) -> None:

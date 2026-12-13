@@ -951,8 +951,8 @@ def test_pick_sum_matches_fetch_dist_wheels(dl: ModuleType) -> None:
 
 def test_platform_patterns_match_dist_deps(dl: ModuleType) -> None:
     dd = _load("dist_deps")
-    assert dl.PLATFORM_SUFFIXES["linux-x86_64"] == dd.PLATFORM_SUFFIXES["linux"]
-    assert dl.PLATFORM_SUFFIXES["windows"] == dd.PLATFORM_SUFFIXES["windows"]
+    assert dl.PLATFORM_SUFFIXES == dd.PLATFORM_SUFFIXES
+    assert dl.OS_ALIASES == dd.PLATFORM_ALIASES
 
 
 # ---------------------------------------------------------------- fill_install_tags

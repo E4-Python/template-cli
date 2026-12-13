@@ -1,13 +1,13 @@
 {%- set env_prefix = app_name | upper | replace('-', '_') -%}
 #!/usr/bin/env sh
-# {{ app_name }} 설치(Linux x86_64): wheel 로 uv tool 설치, {{ app_name }} 를 PATH 에 등록
+# {{ app_name }} 설치(Linux x86_64·aarch64): wheel 로 uv tool 설치, {{ app_name }} 를 PATH 에 등록
 # - wheel: 공개 배포 저장소 Release 에서 로그인 없이 HTTPS 로 받음(아래 판 고정).
 #   SHA256SUMS 를 먼저 받아 현재 OS 용 wheel 줄이 정확히 하나인지 보고, wheel 을 받은 뒤 sha256 대조(다르면 삭제·실패)
 #   - {{ app_name }}: https://github.com/{{ dist_repo }}, 의존 wheel: 아래 DIST_DEPS 목록의 배포 저장소
 #   - 기준 주소는 {{ env_prefix }}_DIST_URL·<의존 wheel 이름 대문자>_DIST_URL(예 E4CLI_DIST_URL,
 #     …/releases/download 에 해당, 뒤에 /<태그>/<파일> 을 붙임)로 덮어씀(시험·미러용)
 # - 이 스크립트를 파일(install.sh)로 실행했고 같은 폴더에 {{ app_name | replace('-', '_') }} wheel 과 목록의 의존 wheel 이 모두 있으면 받지 않고 그것을 씀
-#   (오프라인 설치. 폴더에 두 OS wheel 이 섞여 있어도 현재 OS 용을 고름). `curl | bash`·`sh -s`·`bash -c` 실행은 늘 받음
+#   (오프라인 설치. 폴더에 여러 OS·CPU wheel 이 섞여 있어도 현재 OS·CPU(uname -m: x86_64·aarch64) 용을 고름). `curl | bash`·`sh -s`·`bash -c` 실행은 늘 받음
 # - 의존 wheel({{ dist_deps | map(attribute='name') | join('·') }})은 PyPI 에서 받지 않는(동명 패키지 위험) 패키지라 반드시 로컬 wheel 경로로 설치
 # - 다시 실행하면 업데이트: 우리 패키지({{ app_name | replace('-', '_') }}·의존 dist wheel)만 --reinstall-package 로 다시 설치하고
 #   제3자 패키지(torch 등)는 그대로 둠. 요구에 따라 제3자 판이 바뀌거나 Python 패치판이 바뀌면 uv 가 알아서 바꿈(실측).
@@ -30,7 +30,10 @@ set -eu
 # Release 첨부 때 CI(scripts/fill_install_tags.py)가 채움
 APP_TAG="__APP_TAG__"
 APP_DIST_URL="{{ "${" ~ env_prefix }}_DIST_URL:-https://github.com/{{ dist_repo }}/releases/download}"
-APP_GLOB='{{ app_name | replace('-', '_') }}-*-cp315-cp315-*manylinux*x86_64*.whl'
+# @CPU@ 는 실행 때 uname -m 값(x86_64·aarch64)으로 바뀜
+APP_GLOB='{{ app_name | replace('-', '_') }}-*-cp315-cp315-*manylinux*@CPU@*.whl'
+cpu=""
+
 # 의존 dist wheel 목록: 한 줄에 `<wheel 이름> <공개 배포 저장소> <태그>`(태그는 pyproject [tool.uv.sources] 의 고정 태그)
 DIST_DEPS="{% for d in dist_deps %}{{ d.name | replace('-', '_') }} {{ d.repo }}-dist __TAG_{{ d.name }}__{{ "\n" if not loop.last }}{% endfor %}"
 
@@ -54,13 +57,13 @@ fail() { echo "$*" >&2; restart_units; exit 1; }
 pick() {
   found=""
   count=0
-  for f in "$1"/"$2"-*-cp315-cp315-*manylinux*x86_64*.whl; do
+  for f in "$1"/"$2"-*-cp315-cp315-*manylinux*"$cpu"*.whl; do
     [ -f "$f" ] || continue
     found=$f
     count=$((count + 1))
   done
   if [ "$count" -gt 1 ]; then
-    fail "$2 Linux wheel 선택 실패: $count 개 발견(정확히 1개 필요, 폴더 $1)"
+    fail "$2 Linux($cpu) wheel 선택 실패: $count 개 발견(정확히 1개 필요, 폴더 $1)"
   fi
   printf '%s\n' "$found"
 }
@@ -152,9 +155,11 @@ main() {
   esac
 
   case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) ;;
-    *) fail "지원하지 않는 플랫폼: $(uname -s)-$(uname -m) (Linux x86_64 만 지원)" ;;
+    Linux-x86_64) cpu=x86_64 ;;
+    Linux-aarch64) cpu=aarch64 ;;
+    *) fail "지원하지 않는 플랫폼: $(uname -s)-$(uname -m) (Linux x86_64·aarch64 만 지원)" ;;
   esac
+  APP_GLOB="${APP_GLOB%%@CPU@*}$cpu${APP_GLOB#*@CPU@}"
 
   # 오프라인 경로는 파일 install.sh 로 실행했을 때만(파이프·sh -s·bash -c 는 $0 이 셸 이름)
   # {{ app_name }} 와 목록의 의존 wheel 이 모두 폴더에 있어야 폴더 wheel 을 씀(하나라도 없으면 모두 받음)
@@ -185,7 +190,7 @@ EOF
       [ -n "$wheel" ] || continue
       url=$(dist_url "$wheel" "$repo")
       note "wheel 다운로드: $url/$tag"
-      w=$(download_wheel "$url" "$tag" "$wheel-*-cp315-cp315-*manylinux*x86_64*.whl" "$tmp_dir/$wheel") || exit 1
+      w=$(download_wheel "$url" "$tag" "$wheel-*-cp315-cp315-*manylinux*$cpu*.whl" "$tmp_dir/$wheel") || exit 1
       dep_wheels="$dep_wheels$w
 "
     done 3<<EOF

@@ -1,5 +1,7 @@
 # 오프라인 설치 확인: 공개 dist Release 로 만든 묶음을 인터넷을 끊고 설치(Linux 는 docker --network none,
-# Windows 는 프로그램별 방화벽 차단). 토큰·secret 을 쓰지 않는다(공개 dist 만 받음).
+# Windows 는 프로그램별 방화벽 차단)하고 재설치 뒤 uninstall 로 지워지는지까지 본다. 토큰·secret 을 쓰지 않는다(공개 dist 만 받음).
+# Windows job 은 scripts/*.ps1 전부를 Windows PowerShell 5.1 파서로 문법 검사하고, 서비스가 있는 프로그램이면
+# background start → uninstall.ps1 과 죽은 서비스 기록 처리도 격리 환경에서 실제로 돌린다(모두 scripts/offline_check.py).
 # - PR(설치 스크립트·래퍼·다운로더 변경): 최신 정식판 Release 위에 브랜치 파일을 덮어(--overlay) 확인한다.
 #   검사 대상 wheel 은 PR 코드가 아니라 최신 정식판 wheel 이다(앱 코드 변경은 다음 정식판 뒤 workflow_run 이 확인).
 # - workflow_run: release 가 성공하면(정식판 push 또는 수동 실행의 cut) 최신 Release 를 그대로 확인한다
@@ -7,7 +9,7 @@
 # - 수동: tag(빈 값이면 최신)·overlay 를 고른다.
 # 제한 시간 30분은 첫 실행 전의 값이다: 첫 실행(앱 의존이 큰 경우)에서 로그의 소요 시간·df 를 보고 여기에 실측을 적어 조정한다.
 # Linux 파드 임시 저장소가 모자라면 역할 linux-large 로 바꾼다.
-# concurrency 는 두지 않는다: Windows 러너(win-vm 은 job 마다 스냅샷 복원, windows-latest 도 일회용)가 일회용이라
+# concurrency 는 두지 않는다: Windows 러너(job 마다 스냅샷을 복원하는 일회용 VM)가 일회용이라
 # 방화벽 규칙 잔류·동시 job 간섭이 구조상 없고, 저장소 단위 concurrency 는 저장소 간 직렬화도 못 한다.
 name: offline-check
 
@@ -19,6 +21,8 @@ on:
       - scripts/install.ps1
       - scripts/setup.sh
       - scripts/setup.ps1
+      - scripts/uninstall.sh
+      - scripts/uninstall.ps1
       - scripts/fill_install_tags.py
       - scripts/offline_check.py
       - .github/workflows/offline-check.yml
@@ -59,7 +63,7 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' &&
       (github.event.workflow_run.event == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v'))))
-    runs-on: ${{ vars.RUNNER_LIGHT || 'ubuntu-latest' }}
+    runs-on: ${{ vars.RUNNER_LIGHT }}
     timeout-minutes: 2
     permissions: {}
     outputs:
@@ -109,7 +113,8 @@ jobs:
         run: |
           Get-Date -Format o
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
-      - run: uv run --script scripts/offline_check.py --os windows
+      - name: 오프라인 설치·제거 확인(+ ps1 문법·서비스 제거)
+        run: uv run --script scripts/offline_check.py --os windows
       - name: 차단 규칙 정리
         if: always()
         shell: powershell

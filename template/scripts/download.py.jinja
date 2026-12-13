@@ -71,8 +71,8 @@ PYTHON_SERIES = "3.15"
 ALLOWED_HOSTS = frozenset(
     {"files.pythonhosted.org", "download-r2.pytorch.org", "download.pytorch.org"}
 )
-# 플랫폼별 dist wheel 파일 이름 뒷부분. linux-x86_64·windows 는 dist_deps.py 의 PLATFORM_SUFFIXES
-# (linux·windows)와 같은 값(시험이 같은지 고정)
+# 플랫폼별 dist wheel 파일 이름 뒷부분. 이 파일은 Release 에 혼자 첨부돼 dist_deps.py 를 못 읽으므로
+# dist_deps.py 의 PLATFORM_SUFFIXES·PLATFORM_ALIASES 와 같은 값을 적어 두고 시험이 같은지 고정한다
 PLATFORM_SUFFIXES = {
     "linux-x86_64": "-*-cp315-cp315-*manylinux*x86_64*.whl",
     "linux-arm64": "-*-cp315-cp315-*manylinux*aarch64*.whl",

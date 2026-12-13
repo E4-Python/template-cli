@@ -1,31 +1,41 @@
-# 오프라인 설치 묶음 구성도 (C4)
+# 설치·제거 구성도 (C4)
 
 ```mermaid
 ---
-title: 오프라인 설치 묶음 구성도 (C4)
+title: 설치·제거 구성도 (C4)
 ---
 flowchart LR
   user["<b>운영자</b><br/>[Person]"]
   subgraph net["인터넷 PC [Software System]"]
     maker["<b>download.py</b><br/>[Container: Python]<br/>묶음 생성"]
-    zip[("<b>offline zip</b><br/>[Container: zip]<br/>플랫폼별 묶음(setup·uninstall·files/)")]
+    zip[("<b>offline zip</b><br/>[Container: zip]<br/>setup·uninstall")]
   end
-  dist["<b>dist Release</b><br/>[External System]<br/>wheel·install"]
+  dist["<b>dist Release</b><br/>[External System]<br/>wheel·스크립트"]
   uvrel["<b>uv Release</b><br/>[External System]<br/>uv 바이너리"]
   pbs["<b>Python 배포본</b><br/>[External System]<br/>3.15 압축"]
   pypi["<b>PyPI·색인</b><br/>[External System]<br/>제3자 wheel"]
-  subgraph off["오프라인 PC [Software System]"]
-    wrap["<b>setup</b><br/>[Container: sh·ps1]<br/>환경 설정"]
-    inst["<b>files/install.*</b><br/>[Container: sh·ps1]<br/>uv tool install"]
+  subgraph off["설치 PC [Software System]"]
+    wrap["<b>setup</b><br/>[Container: sh·ps1]<br/>오프라인 설치"]
+    inst["<b>install</b><br/>[Container: sh·ps1]<br/>설치·업데이트"]
+    unin["<b>uninstall</b><br/>[Container: sh·ps1]<br/>제거"]
+    venv["<b>프로그램</b><br/>[Container: uv tool]<br/>독립 가상환경"]
+    svc["<b>서비스 등록</b><br/>[Container: OS]<br/>systemd·스케줄러"]
+    conf[("<b>config.yaml</b><br/>[Container: YAML]<br/>기본 폴더")]
   end
-  user -->|"실행 [--tag --os all·linux-x86_64·linux-arm64·windows]"| maker
+  user -->|"실행 [--tag --os]"| maker
   maker -->|"받기 [HTTPS·sha256]"| dist
   maker -->|"받기 [HTTPS·sha256]"| uvrel
   maker -->|"받기 [HTTPS]"| pbs
-  maker -->|"uv pip compile·받기"| pypi
-  maker -->|"쓰기 [플랫폼마다 zip]"| zip
+  maker -->|"받기 [uv pip compile]"| pypi
+  maker -->|"쓰기"| zip
+  user -->|"온라인 설치 [HTTPS]"| inst
   zip -.->|"USB 복사"| wrap
-  wrap -->|"UV_* 환경 [files/]"| inst
+  wrap -->|"UV_* 환경 [파일]"| inst
+  inst -->|"설치 [uv tool]"| venv
+  inst -->|"첫 설치 때 생성 [init]"| conf
+  user -->|"제거"| unin
+  unin -->|"1. 해제"| svc
+  unin -->|"2. 삭제 [uv tool]"| venv
 ```
 
 ## 설치 확인(CI)

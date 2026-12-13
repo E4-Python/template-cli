@@ -10,4 +10,8 @@
 
 ### c4/
 
-- [c4/offline-install.md](c4/offline-install.md): 오프라인 설치 묶음 구성도 (C4)
+- [c4/offline-install.md](c4/offline-install.md): 설치·제거 구성도 (C4)
+
+### sequence/
+
+- [sequence/uninstall.md](sequence/uninstall.md): 프로그램 제거 흐름

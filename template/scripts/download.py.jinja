@@ -6,8 +6,15 @@
 # ///
 """{{ app_name }} 오프라인 설치 묶음(zip) 생성(인터넷 PC 에서 실행, 표준 라이브러리만 씀).
 
-- 결과: ``{{ app_name }}-offline-<태그>-<os>.zip``(OS 마다 하나) + 옆의 ``<zip>.sha256``
-- 묶음 안: 판 태그가 채워진 설치 스크립트·dist wheel·uv·Python 3.15·제3자 wheel·설치 래퍼·SHA256SUMS
+- 결과: ``{{ app_name }}-offline-<태그>-<플랫폼>.zip``(플랫폼마다 하나) + 옆의 ``<zip>.sha256``.
+  플랫폼은 ``linux-x86_64``·``linux-arm64``·``windows``
+  (``--os linux`` 는 ``linux-x86_64`` 의 별칭, ``all`` 은 셋 모두)
+- 묶음 배치: 맨 위에는 ``setup``(설치·업데이트)·``uninstall``(제거)·``SHA256SUMS`` 만 두고
+  나머지는 ``files/`` 아래에 둔다
+  - ``files/``: 판 태그가 채워진 ``install.*``(설치 스크립트)와 우리 wheel(앱·dist wheel)을
+    같은 폴더에(install 이 자기 폴더에서 wheel 을 찾음),
+    ``files/wheels/``: 제3자 wheel, ``files/uv/``·``files/python/``·``files/data/``·
+    ``files/vcredist/``·``files/overrides.txt``
 - 받는 곳과 검증
   - dist Release(wheel·설치 스크립트·래퍼): SHA256SUMS 대조(의존 태그는 install 스크립트 DIST_DEPS)
   - uv: astral-sh/uv Release + ``.sha256``
@@ -22,7 +29,7 @@
 - 이 파일은 다른 저장소 모듈을 import 하지 않는 자립형이다(Release 에서 이 파일만 받아 실행)
 
 예시:
-    uv run --script scripts/download.py --tag v0.6.1 --os linux --out dist/offline
+    uv run --script scripts/download.py --tag v0.6.1 --os linux-x86_64 --out dist/offline
     OFFLINE_OS=windows uv run --script scripts/download.py --tag v0.6.1
 """
 
@@ -64,11 +71,15 @@ PYTHON_SERIES = "3.15"
 ALLOWED_HOSTS = frozenset(
     {"files.pythonhosted.org", "download-r2.pytorch.org", "download.pytorch.org"}
 )
-# dist_deps.py 의 PLATFORM_SUFFIXES 와 같은 값(시험이 같은지 고정)
+# 플랫폼별 dist wheel 파일 이름 뒷부분. 이 파일은 Release 에 혼자 첨부돼 dist_deps.py 를 못 읽으므로
+# dist_deps.py 의 PLATFORM_SUFFIXES·PLATFORM_ALIASES 와 같은 값을 적어 두고 시험이 같은지 고정한다
 PLATFORM_SUFFIXES = {
-    "linux": "-*-cp315-cp315-*manylinux*x86_64*.whl",
+    "linux-x86_64": "-*-cp315-cp315-*manylinux*x86_64*.whl",
+    "linux-arm64": "-*-cp315-cp315-*manylinux*aarch64*.whl",
     "windows": "-*-cp315-cp315-win_amd64.whl",
 }
+# `--os` 별칭: linux 는 linux-x86_64
+OS_ALIASES = {"linux": "linux-x86_64"}
 TAG_RE = re.compile(r"v\d+\.\d+\.\d+")
 TIMEOUT = 60
 RETRIES = 3
@@ -84,6 +95,7 @@ class ExtraFile:
     url: str
     sha256: str
     path: str
+    # all | linux(두 Linux CPU 모두) | linux-x86_64 | linux-arm64 | windows
     os: str = "all"
 
 
@@ -115,7 +127,8 @@ VC_REDIST_UPDATE_HINT = (
 # --- 앱 고유: 묶음에 동봉할 데이터 파일(모델 가중치 등) ---
 # 각 항목: ExtraFile(url, sha256, path, os). path 는 묶음 안 `data/` 아래 상대 경로(`/` 구분)이고
 # 설치 래퍼가 user_data_dir(앱 이름) 아래 같은 경로로 복사한다(앱이 그곳을 씨앗으로 읽음).
-# os 는 all|linux|windows. sha256 은 받아서 계산한 값을 출처의 공개 해시와 교차 확인해 고정.
+# os 는 all|linux|linux-x86_64|linux-arm64|windows(linux 는 두 Linux CPU 모두).
+# sha256 은 받아서 계산한 값을 출처의 공개 해시와 교차 확인해 고정.
 # 예: ExtraFile("https://…/model.pt", "<64자리 sha256>", "models/model.pt", "all")
 EXTRA_FILES: list[ExtraFile] = []
 # --- 앱 고유 끝 ---
@@ -129,37 +142,60 @@ class BundleError(Exception):
 
 @dataclass(frozen=True)
 class Target:
-    """묶음 대상 OS 하나."""
+    """묶음 대상 플랫폼(OS·CPU) 하나."""
 
-    os_name: str
+    key: str  # linux-x86_64 | linux-arm64 | windows (zip 이름·--os 값)
+    os_name: str  # linux | windows (uv python list 의 os 값)
+    arch: str  # uv python list 의 arch 값(x86_64 | aarch64)
     python_platform: str  # uv pip compile --python-platform
     uv_asset: str
     uv_member: str  # 압축 안 uv 실행 파일 이름
     install_script: str
-    wrapper: str
+    setup_script: str  # 묶음 맨 위의 설치·업데이트 스크립트
+    uninstall_script: str  # 묶음 맨 위의 제거 스크립트
     libc: str  # uv python list 의 libc 값
 
 
 TARGETS = {
-    "linux": Target(
+    "linux-x86_64": Target(
+        "linux-x86_64",
         "linux",
+        "x86_64",
         "x86_64-unknown-linux-gnu",
         "uv-x86_64-unknown-linux-gnu.tar.gz",
         "uv",
         "install.sh",
-        "install-offline.sh",
+        "setup.sh",
+        "uninstall.sh",
+        "gnu",
+    ),
+    "linux-arm64": Target(
+        "linux-arm64",
+        "linux",
+        "aarch64",
+        "aarch64-unknown-linux-gnu",
+        "uv-aarch64-unknown-linux-gnu.tar.gz",
+        "uv",
+        "install.sh",
+        "setup.sh",
+        "uninstall.sh",
         "gnu",
     ),
     "windows": Target(
         "windows",
+        "windows",
+        "x86_64",
         "x86_64-pc-windows-msvc",
         "uv-x86_64-pc-windows-msvc.zip",
         "uv.exe",
         "install.ps1",
-        "install-offline.ps1",
+        "setup.ps1",
+        "uninstall.ps1",
         "none",
     ),
 }
+# 묶음 안에서 files/ 아래에 두는 폴더 이름
+FILES_DIR = "files"
 
 
 @dataclass(frozen=True)
@@ -227,7 +263,7 @@ def vc_redist_sources(target: Target) -> list[Source]:
     """켜져 있고 Windows 일 때만 VC++ 런타임 Source(저장 `vcredist/vc_redist.x64.exe`)."""
     if not (WINDOWS_VC_REDIST and target.os_name == "windows"):
         return []
-    return [Source(VC_REDIST_URL, "vc_redist.x64.exe", VC_REDIST_SHA256, "vcredist")]
+    return [Source(VC_REDIST_URL, "vc_redist.x64.exe", VC_REDIST_SHA256, f"{FILES_DIR}/vcredist")]
 
 
 def validate_extra_path(path: str) -> str:
@@ -244,17 +280,22 @@ def validate_extra_path(path: str) -> str:
     return path
 
 
+EXTRA_OS_VALUES = ("all", "linux", "linux-x86_64", "linux-arm64", "windows")
+
+
 def extra_files(target: Target) -> list[ExtraFile]:
     """대상 OS 에 해당하는 EXTRA_FILES(경로·os·해시 검사, 묶음 안 중복 path 거부)."""
     picked: list[ExtraFile] = []
     seen: set[str] = set()
     for item in EXTRA_FILES:
         validate_extra_path(item.path)
-        if item.os not in ("all", "linux", "windows"):
-            raise BundleError(f"EXTRA_FILES os 오류(all|linux|windows): {item.os!r}({item.path})")
+        if item.os not in EXTRA_OS_VALUES:
+            raise BundleError(
+                f"EXTRA_FILES os 오류({'|'.join(EXTRA_OS_VALUES)}): {item.os!r}({item.path})"
+            )
         if not re.fullmatch(r"[0-9a-f]{64}", item.sha256):
             raise BundleError(f"EXTRA_FILES sha256 오류(64자리 소문자 16진수): {item.path}")
-        if item.os not in ("all", target.os_name):
+        if item.os not in ("all", target.key, target.os_name):
             continue
         if item.path in seen:
             raise BundleError(f"EXTRA_FILES path 중복: {item.path}")
@@ -268,7 +309,9 @@ def extra_sources(target: Target) -> list[Source]:
     sources = []
     for item in extra_files(target):
         folder, _, name = item.path.rpartition("/")
-        sources.append(Source(item.url, name, item.sha256, f"data/{folder}".rstrip("/")))
+        sources.append(
+            Source(item.url, name, item.sha256, f"{FILES_DIR}/data/{folder}".rstrip("/"))
+        )
     return sources
 
 
@@ -439,12 +482,13 @@ class DistPlan:
     """한 태그의 dist Release 해석 결과: 의존 목록과 OS 별 받을 파일."""
 
     deps: list[DepRef]
-    per_os: dict[str, list[Source]]  # OS -> 묶음 최상위에 둘 파일(wheel·설치 스크립트·래퍼)
+    # 플랫폼 -> 묶음에 둘 파일(setup·uninstall 은 맨 위, install 스크립트·wheel 은 files/ 아래)
+    per_os: dict[str, list[Source]]
     install_sh: str
 
 
 def resolve_dist(tag: str, targets: list[Target]) -> DistPlan:
-    """dist Release(앱·의존)의 SHA256SUMS 로 OS 별 받을 파일을 정함(받기 없음, 작은 파일만)."""
+    """dist Release(앱·의존)의 SHA256SUMS 로 플랫폼별 받을 파일을 정함(받기 없음, 작은 파일만)."""
     base = app_base_url(tag)
     sums = fetch_text(f"{base}/SHA256SUMS")
     # DIST_DEPS 는 어느 설치 스크립트에나 같은 목록이라 install.sh 로 읽음
@@ -458,15 +502,18 @@ def resolve_dist(tag: str, targets: list[Target]) -> DistPlan:
     dep_sums = {dep.wheel: fetch_text(f"{dep.base_url()}/SHA256SUMS") for dep in deps}
     per_os: dict[str, list[Source]] = {}
     for target in targets:
-        suffix = PLATFORM_SUFFIXES[target.os_name]
+        suffix = PLATFORM_SUFFIXES[target.key]
         files = [
-            pick_source(base, sums, f"{APP_WHEEL}{suffix}"),
-            pick_source(base, sums, target.install_script),
-            pick_source(base, sums, target.wrapper),
+            pick_source(base, sums, f"{APP_WHEEL}{suffix}", FILES_DIR),
+            pick_source(base, sums, target.install_script, FILES_DIR),
+            pick_source(base, sums, target.setup_script),
+            pick_source(base, sums, target.uninstall_script),
         ]
         for dep in deps:
-            files.append(pick_source(dep.base_url(), dep_sums[dep.wheel], f"{dep.wheel}{suffix}"))
-        per_os[target.os_name] = files
+            files.append(
+                pick_source(dep.base_url(), dep_sums[dep.wheel], f"{dep.wheel}{suffix}", FILES_DIR)
+            )
+        per_os[target.key] = files
     return DistPlan(deps, per_os, install_sh)
 
 
@@ -525,7 +572,7 @@ def list_pythons(uv: Path) -> list[dict[str, Any]]:
 
 
 def pick_python(entries: list[dict[str, Any]], target: Target) -> dict[str, Any]:
-    """대상 OS 의 정식 3.15 최고 patch(cpython·default variant·x86_64). 없으면 uv 갱신 안내."""
+    """대상 플랫폼의 정식 3.15 최고 patch(cpython·default variant·CPU 일치). 없으면 uv 갱신 안내."""
     best: tuple[int, dict[str, Any]] | None = None
     for entry in entries:
         match = re.fullmatch(rf"{re.escape(PYTHON_SERIES)}\.(\d+)", str(entry.get("version", "")))
@@ -534,7 +581,7 @@ def pick_python(entries: list[dict[str, Any]], target: Target) -> dict[str, Any]
         if (
             entry.get("implementation") != "cpython"
             or entry.get("variant") != "default"
-            or entry.get("arch") != "x86_64"
+            or entry.get("arch") != target.arch
             or entry.get("os") != target.os_name
             or entry.get("libc") != target.libc
         ):
@@ -544,7 +591,7 @@ def pick_python(entries: list[dict[str, Any]], target: Target) -> dict[str, Any]
             best = (patch, entry)
     if best is None:
         raise BundleError(
-            f"uv 가 {target.os_name} 용 정식 Python {PYTHON_SERIES} 를 모름(오래된 판): "
+            f"uv 가 {target.key} 용 정식 Python {PYTHON_SERIES} 를 모름(오래된 판): "
             "uv self update 뒤 다시 실행"
         )
     return best[1]
@@ -570,7 +617,7 @@ def python_source(entry: dict[str, Any], sums_cache: dict[str, str]) -> Source:
         digest, picked = pick_sum(sums_cache[sums_url], name)
     except (ValueError, LookupError) as exc:
         raise BundleError(f"Python SHA256SUMS 대조 실패({name}): {exc}") from exc
-    return Source(url, picked, digest, f"python/{release}")
+    return Source(url, picked, digest, f"{FILES_DIR}/python/{release}")
 
 
 def uv_source(version: str, target: Target) -> Source:
@@ -649,8 +696,11 @@ def compile_pylock(
         raise BundleError(f"pylock 읽기 실패: {exc}") from exc
 
 
-def lock_wheels(lock: dict[str, Any], os_name: str = "linux") -> list[Source]:
-    """pylock 에서 제3자 wheel(URL·sha256) 목록. 로컬 경로(dist wheel)는 건너뜀."""
+def lock_wheels(lock: dict[str, Any], os_name: str = "linux-x86_64") -> list[Source]:
+    """pylock 에서 제3자 wheel(URL·sha256) 목록. 로컬 경로(dist wheel)는 건너뜀.
+
+    ``os_name`` 은 플랫폼(linux-x86_64·linux-arm64·windows, ``linux`` 는 linux-x86_64)
+    """
     sources = []
     for pkg in lock.get("packages", []):
         name = pkg.get("name", "?")
@@ -668,8 +718,17 @@ MAX_GLIBC = (2, 28)  # 문서의 glibc 하한(manylinux_2_28)
 _LEGACY_MANYLINUX = {"manylinux1": (2, 5), "manylinux2010": (2, 12), "manylinux2014": (2, 17)}
 
 
-def _platform_rank(plat_tags: str, os_name: str) -> tuple[int, ...] | None:
-    """플랫폼 태그(점으로 이은 것) 중 대상 OS 에 맞는 최선의 순위. 맞는 게 없으면 None."""
+def _split_platform(platform: str) -> tuple[str, str]:
+    """플랫폼 이름(linux·linux-x86_64·linux-arm64·windows)의 (OS, CPU 태그 꼬리)."""
+    platform = OS_ALIASES.get(platform, platform)
+    if platform == "windows":
+        return "windows", "amd64"
+    return "linux", "aarch64" if platform == "linux-arm64" else "x86_64"
+
+
+def _platform_rank(plat_tags: str, platform: str) -> tuple[int, ...] | None:
+    """플랫폼 태그(점으로 이은 것) 중 대상 플랫폼에 맞는 최선의 순위. 맞는 게 없으면 None."""
+    os_name, arch = _split_platform(platform)
     best: tuple[int, ...] | None = None
     for tag in plat_tags.split("."):
         rank: tuple[int, ...] | None = None
@@ -677,8 +736,8 @@ def _platform_rank(plat_tags: str, os_name: str) -> tuple[int, ...] | None:
             rank = (0,)
         elif os_name == "windows" and tag == "win_amd64":
             rank = (1,)
-        elif os_name == "linux" and tag.endswith("_x86_64"):
-            base = tag[: -len("_x86_64")]
+        elif os_name == "linux" and tag.endswith(f"_{arch}"):
+            base = tag[: -len(f"_{arch}")]
             glibc = _LEGACY_MANYLINUX.get(base)
             m = re.fullmatch(r"manylinux_(\d+)_(\d+)", base)
             if m:
@@ -779,7 +838,8 @@ class Entry:
 
 def exec_mode(rel: str) -> int:
     """실행 권한이 필요한 파일(uv·sh)은 0o755, 나머지 0o644."""
-    return 0o755 if rel.endswith(".sh") or rel in ("uv/uv", "uv/uv.exe") else 0o644
+    uv_paths = (f"{FILES_DIR}/uv/uv", f"{FILES_DIR}/uv/uv.exe")
+    return 0o755 if rel.endswith(".sh") or rel in uv_paths else 0o644
 
 
 def sums_text(entries: list[Entry]) -> str:
@@ -843,8 +903,8 @@ def build_target(
     python_entries: list[dict[str, Any]],
     pbs_sums: dict[str, str],
 ) -> dict[str, Any]:
-    """OS 하나의 zip 을 만들어 결과 요약 반환(실패하면 반쯤 만든 zip 을 지움)."""
-    root = f"{APP}-offline-{run.tag}-{target.os_name}"
+    """플랫폼 하나의 zip 을 만들어 결과 요약 반환(실패하면 반쯤 만든 zip 을 지움)."""
+    root = f"{APP}-offline-{run.tag}-{target.key}"
     zip_path = run.out / f"{root}.zip"
     sha_path = Path(f"{zip_path}.sha256")
     before = (run.cache.downloaded, run.cache.reused)
@@ -866,7 +926,7 @@ def build_target(
     size = zip_path.stat().st_size
     log(f"묶음 완료: {zip_path}({size / 1e6:.1f}MB)")
     return {
-        "os": target.os_name,
+        "os": target.key,
         "zip": str(zip_path),
         "sha256_file": str(sha_path),
         "sha256": digest,
@@ -888,7 +948,7 @@ def assemble(
 ) -> list[Entry]:
     """묶음에 들어갈 파일을 받고 stage 에 모아 Entry 목록을 만듦."""
     entries: list[Entry] = []
-    top = dist.per_os[target.os_name]
+    top = dist.per_os[target.key]
     uv_src = uv_source(uv_ver, target)
     py_src = python_source(pick_python(python_entries, target), pbs_sums)
     vc = [*vc_redist_sources(target), *extra_sources(target)]
@@ -897,13 +957,13 @@ def assemble(
         entries.append(Entry(f"{source.folder}/{source.name}".lstrip("/"), fetched[source], 0))
     uv_bin = stage / "uv" / target.uv_member
     extract_uv(fetched[uv_src], target.uv_member, uv_bin)
-    entries.append(Entry(f"uv/{target.uv_member}", uv_bin, 0))
+    entries.append(Entry(f"{FILES_DIR}/uv/{target.uv_member}", uv_bin, 0))
 
     overrides: Path | None = None
     if OVERRIDES.strip():
         overrides = stage / "overrides.txt"
         overrides.write_text(OVERRIDES.strip() + "\n", encoding="utf-8", newline="\n")
-        entries.append(Entry("overrides.txt", overrides, 0))
+        entries.append(Entry(f"{FILES_DIR}/overrides.txt", overrides, 0))
 
     dist_wheels = [fetched[s] for s in top if s.name.endswith(".whl")]
     work = stage / "compile"
@@ -913,12 +973,12 @@ def assemble(
         "".join(f"{path.resolve()}\n" for path in dist_wheels), encoding="utf-8", newline="\n"
     )
     lock = compile_pylock(uv, target, requirements, overrides, work)
-    third = lock_wheels(lock, target.os_name)
+    third = lock_wheels(lock, target.key)
     check_wheels_dir([s.name for s in third], [APP_WHEEL, *(d.wheel for d in dist.deps)])
     third_paths = fetch_all(run.cache, third, run.jobs)
     for source in third:
-        entries.append(Entry(f"wheels/{source.name}", third_paths[source], 0))
-    log(f"[{target.os_name}] 제3자 wheel {len(third)}개")
+        entries.append(Entry(f"{FILES_DIR}/wheels/{source.name}", third_paths[source], 0))
+    log(f"[{target.key}] 제3자 wheel {len(third)}개")
     return [Entry(e.rel, e.src, exec_mode(e.rel)) for e in entries]
 
 
@@ -929,10 +989,10 @@ def run_check(run: Run) -> dict[str, Any]:
     for target in run.targets:
         for source in vc_redist_sources(target):
             check_url_alive(source.url)
-            counts[target.os_name] += 1
+            counts[target.key] += 1
         for source in extra_sources(target):
             check_url_alive(source.url, f"EXTRA_FILES 의 url·sha256 갱신 필요({source.name})")
-            counts[target.os_name] += 1
+            counts[target.key] += 1
     log(f"확인 완료: {APP} {run.tag}, 의존 {', '.join(d.wheel for d in dist.deps)}, 파일 {counts}")
     return {"ok": True, "check": True, "tag": run.tag, "files": counts}
 
@@ -970,9 +1030,12 @@ def build_parser() -> argparse.ArgumentParser:
         description=f"{APP} 오프라인 설치 묶음(zip) 만들기(인터넷 PC 에서 실행)",
         epilog=(
             "예:\n"
-            "  uv run --script scripts/download.py --tag v0.6.1 --os linux --out dist/offline\n"
+            "  uv run --script scripts/download.py --tag v0.6.1 --os linux-x86_64\n"
+            "    --out dist/offline\n"
             "  OFFLINE_OS=windows uv run --script scripts/download.py --tag v0.6.1\n"
-            "환경변수: OFFLINE_OS(linux|windows|all), OFFLINE_CHECK=1(확인 모드)\n"
+            "환경변수: OFFLINE_OS(linux-x86_64|linux-arm64|windows|linux|all),\n"
+            "  OFFLINE_CHECK=1(확인 모드)\n"
+            "--os linux 는 linux-x86_64 의 별칭, all 은 세 플랫폼 모두(플랫폼마다 zip 하나)\n"
             "종료 코드: 0 성공, 1 실패, 2 사용법 오류"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -980,9 +1043,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tag", required=True, help="정식판 태그 vX.Y.Z(개발판은 지원 안 함)")
     parser.add_argument(
         "--os",
-        choices=["linux", "windows", "all"],
+        choices=[*TARGETS, *OS_ALIASES, "all"],
         default=os.environ.get("OFFLINE_OS") or "all",
-        help="대상 OS(기본 all, 환경변수 OFFLINE_OS)",
+        help="대상 플랫폼(기본 all, 환경변수 OFFLINE_OS). linux 는 linux-x86_64 의 별칭",
     )
     parser.add_argument(
         "--out", type=Path, default=Path.cwd(), help="zip 을 둘 폴더(기본: 현재 폴더)"
@@ -1004,11 +1067,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not TAG_RE.fullmatch(args.tag):
         parser.error(f"--tag 는 정식판 vX.Y.Z 꼴이어야 함(받은 값: {args.tag})")
-    if args.os not in ("linux", "windows", "all"):
-        parser.error(f"OFFLINE_OS 는 linux|windows|all 이어야 함(받은 값: {args.os})")
+    if args.os not in (*TARGETS, *OS_ALIASES, "all"):
+        parser.error(
+            f"OFFLINE_OS 는 {'|'.join([*TARGETS, *OS_ALIASES, 'all'])} 이어야 함"
+            f"(받은 값: {args.os})"
+        )
     if args.jobs < 1:
         parser.error("--jobs 는 1 이상")
-    targets = list(TARGETS.values()) if args.os == "all" else [TARGETS[args.os]]
+    if args.os == "all":
+        targets = list(TARGETS.values())
+    else:
+        targets = [TARGETS[OS_ALIASES.get(args.os, args.os)]]
     cache = Cache(args.cache_dir or default_cache_dir())
     run = Run(args.tag, targets, args.out, cache, args.jobs)
     try:

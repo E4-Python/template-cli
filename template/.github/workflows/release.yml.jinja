@@ -7,13 +7,18 @@
       uv_version: '0.13.13'
       build_script: scripts/build_cython_wheels.py
       packages: {{ package_name }} {{ dist_deps | map(attribute='name') | map('replace', '-', '_') | join(' ') }}
-      # 플랫폼마다 {{ app_name }} wheel 1개(의존 dist wheel 은 만들지 않고 시험용으로만 받음)
+      # 플랫폼(Windows·Linux x86_64·Linux aarch64)마다 {{ app_name }} wheel 1개(의존 dist wheel 은 만들지 않고 시험용으로만 받음)
       wheels_per_platform: 1
+      # Linux wheel 을 x86_64·aarch64 두 CPU 로 만든다(같은 러너에서 교차 컴파일, aarch64 시험은 에뮬레이션 컨테이너)
+      linux_arm64: true
       # --- 앱 고유: wheel 시험 마커·추가 파일·설치 인자(pytest_marker_linux·pytest_marker_windows·pytest_extra_files·install_args) ---
       # --- 앱 고유 끝 ---
-      # 의존 dist wheel({{ dist_names }})을 이 OS 용으로 공개 배포 저장소에서 받아 wheels/ 에 둔다(토큰 없음)
+      # 의존 dist wheel({{ dist_names }})을 이 OS·CPU 용으로 공개 배포 저장소에서 받아 wheels/ 에 둔다(토큰 없음).
+      # aarch64 시험 컨테이너 안에서는 uname -m 이 aarch64 라 linux-arm64 wheel 을 받는다
       pre_build: |
-        if [ "$RUNNER_OS" = Windows ]; then plat=windows; else plat=linux; fi
+        if [ "$RUNNER_OS" = Windows ]; then plat=windows
+        elif [ "$(uname -m)" = aarch64 ]; then plat=linux-arm64
+        else plat=linux-x86_64; fi
         python scripts/fetch_dist_wheels.py --platform "$plat" --out wheels
         # --- 앱 고유: 빌드 전 추가 준비(예 install_args 가 쓰는 파일) ---
         # --- 앱 고유 끝 ---
@@ -23,15 +28,113 @@
         # --- 앱 고유: 설치본 스모크(설정 없이 도는 dry-run) ---
         "$exe" {% if run_command %}{{ run_command }} {% endif %}--dry-run > /dev/null
         # --- 앱 고유 끝 ---
-      # 설치 스크립트 2회(설치·갱신) + 설치된 판 확인
+      # 설치 스크립트 2회(설치·갱신) + 설치된 판 확인 + 제거 확인
       post_install: bash scripts/ci_post_install.sh
 {%- endmacro %}
+{%- macro dist_expect_block() %}
+      # 정식판 Release 를 공개 배포 저장소로 복사(첨부는 아래 패턴마다 정확히 하나, SHA256SUMS 는 제외하고 복사 쪽이 만듦)
+      dist_repo: {{ dist_repo }}
+      dist_expect: |
+        {{ app_name | replace('-', '_') }}-*-win_amd64.whl
+        {{ app_name | replace('-', '_') }}-*-manylinux*_x86_64.whl
+        {{ app_name | replace('-', '_') }}-*-manylinux*_aarch64.whl
+        install.sh
+        install.ps1
+        download.sh
+        download.ps1
+        download.py
+        setup.sh
+        setup.ps1
+        uninstall.sh
+        uninstall.ps1
+{%- if has_config %}
+        config.example.yaml
+{%- endif %}
+{%- endmacro %}
+{%- macro dist_secrets() %}
+{%- raw %}
+      dist_app_id: ${{ secrets.DIST_APP_ID }}
+      dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
+{%- endraw %}
+{%- endmacro %}
+{%- macro runners() %}
+{%- raw %}
+      runner_linux: ${{ fromJSON(needs.runner.outputs.map).linux }}
+      runner_windows: ${{ fromJSON(needs.runner.outputs.map).windows }}
+      runner_dist: ${{ fromJSON(needs.runner.outputs.map).linux }}
+{%- endraw %}
+{%- endmacro %}
+{%- macro dev_flow() %}
+{{- runners() }}
+{%- raw %}
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.python }}
+      channel: dev
+      release_tag: ${{ needs.version.outputs.label }}
+{%- endraw %}
+{%- endmacro %}
+{%- macro tagged_flow() %}
+{{- runners() }}
+{%- raw %}
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.python }}
+      channel: release
+      release_tag: ${{ github.ref_name }}
+{%- endraw %}
+{%- endmacro %}
+{%- macro cut_flow() %}
+{{- runners() }}
+{%- raw %}
+      ref: ${{ needs.cut.outputs.sha }}
+      version: ${{ needs.cut.outputs.version }}
+      channel: release
+      release_tag: ${{ needs.cut.outputs.tag }}
+{%- endraw %}
+{%- endmacro %}
+{#- 이미지 검사(push: false)와 push 두 호출이 같은 입력을 쓰도록 한 곳에 둔다(platforms·wheels_artifact_* 가 다르면 검사한 것과 다른 이미지가 올라감) #}
+{%- macro image_flow(kind) %}
+      runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
+{%- if kind == 'dev' %}
+{%- raw %}
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.python }}
+      label: ${{ needs.version.outputs.label }}
+{%- endraw %}
+      channel: dev
+{%- elif kind == 'tagged' %}
+{%- raw %}
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.python }}
+      label: ${{ needs.version.outputs.label }}
+{%- endraw %}
+      channel: release
+{%- else %}
+{%- raw %}
+      ref: ${{ needs.cut.outputs.sha }}
+      version: ${{ needs.cut.outputs.version }}
+      label: ${{ needs.cut.outputs.tag }}
+{%- endraw %}
+      channel: release
+{%- endif %}
+      image: {{ image }}
+      platforms: linux/amd64,linux/arm64
+      wheels_artifact_amd64: wheels-Linux
+      wheels_artifact_arm64: wheels-Linux-arm64
+      # 컴파일 산출물(.so)에 tests 실행(push 전)
+      test_target: test
+{%- if kind == 'cut' %}
+      verify_command: bash scripts/ci_verify_image.sh "$IMAGE_TAG" {% raw %}${{ needs.cut.outputs.version }}{% endraw %}
+{%- else %}
+      verify_command: bash scripts/ci_verify_image.sh "$IMAGE_TAG" {% raw %}${{ needs.version.outputs.python }}{% endraw %}
+{%- endif %}
+{%- endmacro %}
 {%- macro release_dist() %}
-      # 판을 채운 설치 스크립트{% if has_config %}와 예시 설정{% endif %}을 Release 에 첨부. 오프라인 묶음 만들기(download 셋)·설치 래퍼 둘도 함께(정식판만).
-      # 배포 저장소 main 전용 첨부(BOM 을 뗀 install-iex.ps1·download-iex.ps1, dist-README.md)도 함께
+      # 판을 채운 설치 스크립트·제거 스크립트{% if has_config %}와 예시 설정{% endif %}을 Release 에 첨부. 오프라인 묶음 만들기(download 셋)·설치 래퍼 둘도 함께(정식판만).
+      # 배포 저장소 main 전용 첨부(BOM 을 뗀 install-iex.ps1·uninstall-iex.ps1·download-iex.ps1, dist-README.md)도 함께
       prepare_assets: |
         python scripts/fill_install_tags.py --out "$ASSET_DIR" --tag "$RELEASE_TAG"
-        cp scripts/download.py scripts/install-offline.sh scripts/install-offline.ps1 "$ASSET_DIR"/
+        cp scripts/download.py scripts/setup.sh scripts/setup.ps1 "$ASSET_DIR"/
+        # uninstall.sh·uninstall.ps1·uninstall-iex.ps1 은 위 fill_install_tags 가 같은 폴더에 둠
 {%- if has_config %}
         cp src/{{ package_name }}/config.example.yaml "$ASSET_DIR"/
 {%- endif %}
@@ -44,35 +147,25 @@
         assets/download.ps1
         assets/download-iex.ps1
         assets/download.py
-        assets/install-offline.sh
-        assets/install-offline.ps1
+        assets/setup.sh
+        assets/setup.ps1
+        assets/uninstall.sh
+        assets/uninstall.ps1
+        assets/uninstall-iex.ps1
 {%- if has_config %}
         assets/config.example.yaml
 {%- endif %}
         assets/dist-README.md
-      # 정식판 Release 를 공개 배포 저장소로 복사(첨부는 아래 패턴마다 정확히 하나, SHA256SUMS 는 제외하고 복사 쪽이 만듦)
-      dist_repo: {{ dist_repo }}
-      dist_expect: |
-        {{ app_name | replace('-', '_') }}-*-win_amd64.whl
-        {{ app_name | replace('-', '_') }}-*-manylinux*_x86_64.whl
-        install.sh
-        install.ps1
-        download.sh
-        download.ps1
-        download.py
-        install-offline.sh
-        install-offline.ps1
-{%- if has_config %}
-        config.example.yaml
-{%- endif %}
+{{- dist_expect_block() }}
       # 배포 저장소 main 에 둘 첨부(staging 에 한 커밋 → smoke 성공 뒤 main 승격). dist_expect 밖 둘은 브랜치 전용(배포 Release 에는 안 올림)
-      #  - install-iex.ps1=install.ps1·download-iex.ps1=download.ps1: PS 5.1 irm | iex 는 BOM 문자를 첫 줄 명령으로 읽어 main 에는 BOM 없는 사본
-      #  - download.py·install-offline.* 는 Release 에만 둠(download.sh 가 같은 태그 Release 에서 받음)
-      dist_branch_files: install.sh install-iex.ps1=install.ps1 download.sh download-iex.ps1=download.ps1{% if has_config %} config.example.yaml{% endif %} dist-README.md=README.md
+      #  - install-iex.ps1=install.ps1·uninstall-iex.ps1=uninstall.ps1·download-iex.ps1=download.ps1: PS 5.1 irm | iex 는 BOM 문자를 첫 줄 명령으로 읽어 main 에는 BOM 없는 사본
+      #  - download.py·setup.* 는 Release 에만 둠(download.sh 가 같은 태그 Release 에서 받음)
+      dist_branch_files: install.sh install-iex.ps1=install.ps1 uninstall.sh uninstall-iex.ps1=uninstall.ps1 download.sh download-iex.ps1=download.ps1{% if has_config %} config.example.yaml{% endif %} dist-README.md=README.md
       # 배포 저장소 staging 에서 토큰 없이 한 줄 설치(Linux·Windows 러너). 성공해야 main 으로 승격
       #  - DIST_STAGING_URL = raw/<staging 커밋 sha>(사용자 주소 raw/main 과 같은 경로): curl | bash, irm | iex(PS 5.1·pwsh)
       #  - DIST_TAG_URL = 그 태그의 Release 다운로드 폴더(판 고정 설치): curl | bash, iwr → -File 한 번
       #  - DIST_STAGING_URL 이 없으면(옛 판 재복사, staging 미변경) Release 경로만, Windows 는 두 PowerShell 모두
+      #  - 마지막에 한 줄 uninstall(curl | bash, irm | iex, 판 고정 -File)로 지우고 실행 파일이 없는지 확인
       dist_smoke: |
         set -euo pipefail
         # 설치 스크립트가 uv 를 ~/.local/bin 등에 깔므로 PATH 에 넣고, exe 위치는 uv tool dir --bin 으로 찾음(없을 때만 ~/.local/bin)
@@ -89,6 +182,8 @@
         }
         # 회차마다 이전 exe 를 지워 이번 회차 설치가 만든 것만 확인
         clear_exe() { [ -z "$exe" ] || rm -f "$exe"; }
+        # 제거 스크립트가 실행 파일을 지웠는지 확인
+        check_gone() { [ ! -e "$exe" ] || { echo "제거 뒤에도 $exe 가 남음" >&2; exit 1; }; }
         if [ "$RUNNER_OS" = Windows ]; then
           export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
           if [ -n "$staging" ]; then
@@ -111,26 +206,40 @@
             "$ps" -NoProfile -Command 'iwr "$env:DIST_TAG_URL/install.ps1" -OutFile $env:TEMP\{{ app_name }}-install.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-install.ps1 }'
             check_exe .exe
           done
-          # 오프라인 묶음 만들기 한 줄(확인 모드: uv 준비·같은 태그 download.py 받기·Release 파일 구성 확인까지, 받기 없음)
+          # 오프라인 묶음 만들기 한 줄(확인 모드: uv 준비·같은 태그 download.py 받기·세 플랫폼(--os all) Release 파일 구성 확인까지, 받기 없음)
           if [ -n "$staging" ]; then
-            powershell -NoProfile -Command '$env:OFFLINE_CHECK = "1"; irm "$env:DIST_STAGING_URL/download.ps1" | iex'
+            powershell -NoProfile -Command '$env:OFFLINE_OS = "all"; $env:OFFLINE_CHECK = "1"; irm "$env:DIST_STAGING_URL/download.ps1" | iex'
           fi
-          powershell -NoProfile -Command '$env:OFFLINE_CHECK = "1"; iwr "$env:DIST_TAG_URL/download.ps1" -OutFile $env:TEMP\{{ app_name }}-download.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-download.ps1 }'
+          powershell -NoProfile -Command '$env:OFFLINE_OS = "all"; $env:OFFLINE_CHECK = "1"; iwr "$env:DIST_TAG_URL/download.ps1" -OutFile $env:TEMP\{{ app_name }}-download.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-download.ps1 }'
+          # 한 줄 제거: 마지막 tag 설치가 남아 있으므로 지워지는지 확인(staging 은 irm | iex, 판 고정은 -File, 이미 지워졌어도 종료 0)
+          if [ -n "$staging" ]; then
+            if out=$(powershell -NoProfile -Command '$Error.Clear(); irm "$env:DIST_STAGING_URL/uninstall.ps1" | iex; if ($Error.Count -ne 0) { [Console]::Error.WriteLine("iex 뒤 남은 오류 " + $Error.Count + " 개"); $Error | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }' 2>&1); then rc=0; else rc=$?; fi
+            printf '%s\n' "$out"
+            [ "$rc" -eq 0 ] || { echo "irm | iex 제거 실패(종료 코드 $rc)" >&2; exit 1; }
+            case "$out" in *'is not recognized'*) echo "uninstall iex 출력에 'is not recognized' 있음" >&2; exit 1 ;; esac
+            check_gone
+          fi
+          powershell -NoProfile -Command 'iwr "$env:DIST_TAG_URL/uninstall.ps1" -OutFile $env:TEMP\{{ app_name }}-uninstall.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-uninstall.ps1 }'
+          check_gone
         else
           if [ -n "$staging" ]; then
             curl -fsSL "$staging/install.sh" | bash
             check_exe ""
-            clear_exe
+            curl -fsSL "$staging/uninstall.sh" | bash
+            check_gone
           fi
           curl -fsSL "$DIST_TAG_URL/install.sh" | bash
           check_exe ""
-          # 오프라인 묶음 만들기 한 줄(확인 모드: uv 준비·같은 태그 download.py 받기·Release 파일 구성 확인까지, 받기 없음)
+          # 한 줄 제거(판 고정 주소)
+          curl -fsSL "$DIST_TAG_URL/uninstall.sh" | bash
+          check_gone
+          # 오프라인 묶음 만들기 한 줄(확인 모드: uv 준비·같은 태그 download.py 받기·세 플랫폼(--os all) Release 파일 구성 확인까지, 받기 없음)
           if [ -n "$staging" ]; then
-            curl -fsSL "$staging/download.sh" | bash -s -- --check
+            curl -fsSL "$staging/download.sh" | bash -s -- --os all --check
           fi
-          curl -fsSL "$DIST_TAG_URL/download.sh" | bash -s -- --check
+          curl -fsSL "$DIST_TAG_URL/download.sh" | bash -s -- --os all --check
         fi
-      release_notes: Cython 확장 모듈 wheel(Python 3.15, Windows·Linux)과 설치 스크립트{% if has_config %}·예시 설정{% endif %}. 같은 파일이 공개 배포 저장소 {{ dist_repo }} 에도 복사됨(의존 wheel 은 설치 스크립트가 공개 {{ dist_repos | join('·') }} 에서 받음). 설치는 배포 저장소 README 의 한 줄 설치 참고, 인터넷 없는 PC 용 묶음은 download.sh·download.ps1 로 만듦(docs/setup.md "오프라인 설치")
+      release_notes: Cython 확장 모듈 wheel(Python 3.15, Windows·Linux x86_64·aarch64)과 설치·제거 스크립트{% if has_config %}·예시 설정{% endif %}. 같은 파일이 공개 배포 저장소 {{ dist_repo }} 에도 복사됨(의존 wheel 은 설치 스크립트가 공개 {{ dist_repos | join('·') }} 에서 받음). 설치는 배포 저장소 README 의 한 줄 설치 참고, 인터넷 없는 PC 용 묶음은 download.sh·download.ps1 로 만듦(docs/setup.md "오프라인 설치")
 {%- endmacro -%}
 # 릴리스 입구. 판은 저장소에 적지 않고 커밋 기록(vX.Y.Z 태그 + Conventional Commits)으로 계산한다.
 #  - main push: 개발판 wheel 을 프리릴리스 `X.Y.Z.devN-g<sha>` 로{% if has_docker %}, 이미지를 GHCR `<label>`·`edge` 로{% endif %} 올리고 오래된 개발판을 정리
@@ -164,7 +273,7 @@ concurrency:
 
 jobs:
   runner:
-    runs-on: {% raw %}${{ vars.RUNNER_LIGHT || 'ubuntu-latest' }}{% endraw %}
+    runs-on: {% raw %}${{ vars.RUNNER_LIGHT }}{% endraw %}
     timeout-minutes: 2
     permissions: {}
     outputs:
@@ -177,7 +286,7 @@ jobs:
 
   version:
     if: github.event_name == 'push'
-    runs-on: {% raw %}${{ vars.RUNNER_LIGHT || 'ubuntu-latest' }}{% endraw %}
+    runs-on: {% raw %}${{ vars.RUNNER_LIGHT }}{% endraw %}
     timeout-minutes: 10
     outputs:
 {%- raw %}
@@ -194,23 +303,35 @@ jobs:
       - id: v
         uses: E4-Actions/workflows/actions/version@v1
 
-  dev:
-    name: dev wheels
+{%- if has_docker %}
+
+  dev-wheels-build:
+    name: dev wheels build
     needs: [runner, version]
     if: github.ref == 'refs/heads/main'
     uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
     permissions:
       contents: write
     with:
-      runner_linux: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
-      runner_windows: {% raw %}${{ fromJSON(needs.runner.outputs.map).windows }}{% endraw %}
-      runner_dist: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
-{%- raw %}
-      ref: ${{ needs.version.outputs.sha }}
-      version: ${{ needs.version.outputs.python }}
-      channel: dev
-      release_tag: ${{ needs.version.outputs.label }}
-{%- endraw %}
+      stage: build
+{{- dev_flow() }}
+{{- wheels_common() }}
+{%- endif %}
+
+  dev-wheels:
+    name: dev wheels{% if has_docker %} finish{% endif %}
+    needs: [runner, version{% if has_docker %}, dev-wheels-build{% endif %}]
+{%- if not has_docker %}
+    if: github.ref == 'refs/heads/main'
+{%- endif %}
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    permissions:
+      contents: write
+    with:
+{%- if has_docker %}
+      stage: finish
+{%- endif %}
+{{- dev_flow() }}
 {{- wheels_common() }}
       # 판을 채운 설치 스크립트{% if has_config %}와 예시 설정{% endif %}을 Release 에 첨부
       prepare_assets: |
@@ -224,33 +345,38 @@ jobs:
 {%- if has_config %}
         assets/config.example.yaml
 {%- endif %}
-      release_notes: 개발판 Cython 확장 모듈 wheel(Python 3.15, Windows·Linux)과 설치 스크립트{% if has_config %}·예시 설정{% endif %}. 쓰는 쪽은 정식 vX.Y.Z Release 를 쓸 것
+      release_notes: 개발판 Cython 확장 모듈 wheel(Python 3.15, Windows·Linux x86_64·aarch64)과 설치 스크립트{% if has_config %}·예시 설정{% endif %}. 쓰는 쪽은 정식 vX.Y.Z Release 를 쓸 것
 {%- if has_docker %}
 
-  dev-image:
-    name: dev image
-    needs: [runner, version, dev]
+  dev-image-check:
+    name: dev image check
+    needs: [runner, version, dev-wheels-build]
+    if: github.ref == 'refs/heads/main'
     uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
     permissions:
       contents: read
       packages: write
     with:
-      runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
-{%- raw %}
-      ref: ${{ needs.version.outputs.sha }}
-      version: ${{ needs.version.outputs.python }}
-      label: ${{ needs.version.outputs.label }}
-{%- endraw %}
-      channel: dev
-      image: {{ image }}
-      # 컴파일 산출물(.so)에 tests 실행(push 전)
-      test_target: test
-      verify_command: bash scripts/ci_verify_image.sh "$IMAGE_TAG" {% raw %}${{ needs.version.outputs.python }}{% endraw %}
+      push: false
+{{- image_flow('dev') }}
+
+  dev-image:
+    name: dev image
+    needs: [runner, version, dev-wheels, dev-image-check]
+    uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    with:
+      # 검증은 image-check 가 wheels 와 병렬로 끝낸다. 여기서는 둘 통과 뒤 push 만(빌드 입력은 image-check 와 같아야 함)
+      push: true
+      skip_checks: true
+{{- image_flow('dev') }}
 {%- endif %}
 
   prune:
     name: prune dev
-    needs: [runner, dev{% if has_docker %}, dev-image{% endif %}]
+    needs: [runner, dev-wheels{% if has_docker %}, dev-image{% endif %}]
     uses: E4-Actions/workflows/.github/workflows/prune-dev.yml@v1
     permissions:
       contents: write
@@ -264,49 +390,68 @@ jobs:
       owner_type: orgs
 {%- endif %}
 
-  tagged:
-    name: release wheels (tag)
+{%- if has_docker %}
+
+  tagged-wheels-build:
+    name: release (tag) wheels build
     needs: [runner, version]
     if: startsWith(github.ref, 'refs/tags/v') && needs.version.outputs.is_release == 'true'
     uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
     permissions:
       contents: write
     secrets:
-{%- raw %}
-      dist_app_id: ${{ secrets.DIST_APP_ID }}
-      dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
+{{- dist_secrets() }}
     with:
-      runner_linux: ${{ fromJSON(needs.runner.outputs.map).linux }}
-      runner_windows: ${{ fromJSON(needs.runner.outputs.map).windows }}
-      runner_dist: ${{ fromJSON(needs.runner.outputs.map).linux }}
-      ref: ${{ needs.version.outputs.sha }}
-      version: ${{ needs.version.outputs.python }}
-      channel: release
-      release_tag: ${{ github.ref_name }}
-{%- endraw %}
+      stage: build
+{{- tagged_flow() }}
+{{- wheels_common() }}
+{{- dist_expect_block() }}
+{%- endif %}
+
+  tagged-wheels:
+    name: release (tag) wheels{% if has_docker %} finish{% endif %}
+    needs: [runner, version{% if has_docker %}, tagged-wheels-build{% endif %}]
+{%- if not has_docker %}
+    if: startsWith(github.ref, 'refs/tags/v') && needs.version.outputs.is_release == 'true'
+{%- endif %}
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    permissions:
+      contents: write
+    secrets:
+{{- dist_secrets() }}
+    with:
+{%- if has_docker %}
+      stage: finish
+{%- endif %}
+{{- tagged_flow() }}
 {{- wheels_common() }}
 {{- release_dist() }}
 {%- if has_docker %}
 
-  tagged-image:
-    name: release image (tag)
-    needs: [runner, version, tagged]
+  tagged-image-check:
+    name: release (tag) image check
+    needs: [runner, version, tagged-wheels-build]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.version.outputs.is_release == 'true'
     uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
     permissions:
       contents: read
       packages: write
     with:
-      runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
-{%- raw %}
-      ref: ${{ needs.version.outputs.sha }}
-      version: ${{ needs.version.outputs.python }}
-      label: ${{ needs.version.outputs.label }}
-{%- endraw %}
-      channel: release
-      image: {{ image }}
-      # 컴파일 산출물(.so)에 tests 실행(push 전)
-      test_target: test
-      verify_command: bash scripts/ci_verify_image.sh "$IMAGE_TAG" {% raw %}${{ needs.version.outputs.python }}{% endraw %}
+      push: false
+{{- image_flow('tagged') }}
+
+  tagged-image:
+    name: release (tag) image
+    needs: [runner, version, tagged-wheels, tagged-image-check]
+    uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    with:
+      # 검증은 image-check 가 wheels 와 병렬로 끝낸다. 여기서는 둘 통과 뒤 push 만(빌드 입력은 image-check 와 같아야 함)
+      push: true
+      skip_checks: true
+{{- image_flow('tagged') }}
 {%- endif %}
 
   cut:
@@ -318,48 +463,64 @@ jobs:
     with:
       runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
       dry_run: {% raw %}${{ inputs.dry_run }}{% endraw %}
+{%- if has_docker %}
 
-  cut-build:
-    name: release wheels (cut)
+  cut-wheels-build:
+    name: release (cut) wheels build
     needs: [runner, cut]
     if: github.event_name == 'workflow_dispatch' && inputs.dry_run == false
     uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
     permissions:
       contents: write
     secrets:
-{%- raw %}
-      dist_app_id: ${{ secrets.DIST_APP_ID }}
-      dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
+{{- dist_secrets() }}
     with:
-      runner_linux: ${{ fromJSON(needs.runner.outputs.map).linux }}
-      runner_windows: ${{ fromJSON(needs.runner.outputs.map).windows }}
-      runner_dist: ${{ fromJSON(needs.runner.outputs.map).linux }}
-      ref: ${{ needs.cut.outputs.sha }}
-      version: ${{ needs.cut.outputs.version }}
-      channel: release
-      release_tag: ${{ needs.cut.outputs.tag }}
-{%- endraw %}
+      stage: build
+{{- cut_flow() }}
+{{- wheels_common() }}
+{{- dist_expect_block() }}
+{%- endif %}
+
+  cut-wheels:
+    name: release (cut) wheels{% if has_docker %} finish{% endif %}
+    needs: [runner, cut{% if has_docker %}, cut-wheels-build{% endif %}]
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run == false
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    permissions:
+      contents: write
+    secrets:
+{{- dist_secrets() }}
+    with:
+{%- if has_docker %}
+      stage: finish
+{%- endif %}
+{{- cut_flow() }}
 {{- wheels_common() }}
 {{- release_dist() }}
 {%- if has_docker %}
 
-  cut-image:
-    name: release image (cut)
-    needs: [runner, cut, cut-build]
+  cut-image-check:
+    name: release (cut) image check
+    needs: [runner, cut, cut-wheels-build]
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run == false
     uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
     permissions:
       contents: read
       packages: write
     with:
-      runner: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
-{%- raw %}
-      ref: ${{ needs.cut.outputs.sha }}
-      version: ${{ needs.cut.outputs.version }}
-      label: ${{ needs.cut.outputs.tag }}
-{%- endraw %}
-      channel: release
-      image: {{ image }}
-      # 컴파일 산출물(.so)에 tests 실행(push 전)
-      test_target: test
-      verify_command: bash scripts/ci_verify_image.sh "$IMAGE_TAG" {% raw %}${{ needs.cut.outputs.version }}{% endraw %}
+      push: false
+{{- image_flow('cut') }}
+
+  cut-image:
+    name: release (cut) image
+    needs: [runner, cut, cut-wheels, cut-image-check]
+    uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    with:
+      # 검증은 image-check 가 wheels 와 병렬로 끝낸다. 여기서는 둘 통과 뒤 push 만(빌드 입력은 image-check 와 같아야 함)
+      push: true
+      skip_checks: true
+{{- image_flow('cut') }}
 {%- endif %}

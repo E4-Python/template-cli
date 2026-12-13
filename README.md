@@ -5,9 +5,10 @@ e4cli(`E4-Python/cli-base`) 기반 배포용 CLI 프로그램 저장소를 만�
 생성되는 저장소는 다음을 갖춘다.
 
 - CLI 공통 틀: `-v` 판 출력, 종료 코드(0·1·2·130), 로그 옵션, 질문에 따라 설정 찾기·`init`·service/background·`--health-check`
-- 배포: Cython wheel(Windows·manylinux) 개발판 자동·정식판 수동 릴리스, 공개 배포 저장소(`<이름>-dist`) 복사, 설치 스크립트
-  (`install.sh`·`install.ps1`, SHA256SUMS 대조), 인터넷 없는 PC 용 오프라인 설치 묶음 zip(`download.sh`·`download.ps1`,
-  설치 래퍼 `install-offline.*`), 선택으로 컨테이너 이미지(GHCR)
+- 배포: Cython wheel(Windows x86_64, Linux x86_64·aarch64 glibc 2.28 이상) 개발판 자동·정식판 수동 릴리스, 공개 배포 저장소(`<이름>-dist`) 복사,
+  설치·업데이트 스크립트(`install.sh`·`install.ps1`, SHA256SUMS 대조, 다시 실행하면 바뀐 패키지만 갱신)와 제거 스크립트(`uninstall.sh`·`uninstall.ps1`,
+  서비스·백그라운드 실행 정리), 인터넷 없는 PC 용 오프라인 묶음 zip(`download.sh`·`download.ps1` 이 플랫폼마다 만들고, 묶음 안 `setup.*`·`uninstall.*` 와 `files/`), 선택으로 컨테이너 이미지(GHCR)
+- 생성되는 README 와 배포 저장소 README 는 소개 → 설치(온라인·오프라인) → 사용 → 업데이트 → 제거 → 문서 순서이고, 상세는 `docs/setup.md` 에 둔다
 - 저장소 규칙: main 직접 push 차단 hook, PR 제목 검사, 개발판 정리, AGENTS.md
 
 ## 사용
@@ -33,7 +34,7 @@ cd my-app && uvx copier update                         # 템플릿 새 태그 �
 | `subcommands` | 빈 값 | 앱 하위 명령(쉼표 구분, 예 `live, batch`). 명령마다 공통 옵션이 붙음. `init`·`service`·`background` 는 못 씀 |
 | `service_command` | `subcommands` 첫 항목 | service·background·헬스·`--duration` 이 붙는 하위 명령(`has_service` 이고 하위 명령이 있을 때만) |
 | `has_docker` | `false` | 컨테이너 이미지(`Dockerfile`·이미지 검증·GHCR 워크플로) |
-| `dist_deps` | e4cli `v0.1.0` | 의존 dist wheel 목록(`name`·`repo`·`tag`), e4cli 필수 |
+| `dist_deps` | e4cli `v0.4.0` | 의존 dist wheel 목록(`name`·`repo`·`tag`), e4cli 필수 |
 
 `dist_deps` 는 비공개 소스 저장소의 git 태그 의존이다. 정식판 wheel 은 공개 `<repo>-dist` 에 같은 태그로 있어야 한다.
 
@@ -105,7 +106,6 @@ wheel(SHA256SUMS 대조, Python 3.15) 설치 → `ruff check`·`ruff format --ch
 (서비스 반복 시험은 앱 훅으로 판정하는 게 맞아 뺀다).
 `sub` 조합은 `scripts/app_variant.py` 로 앱을 다른 모양(batch 필수 위치 인자, live 가 자체 루프·자체 상태 형식·세 인자 훅,
 서비스용 엄격 검사, 설정 파일 없을 때 환경변수 필요)으로 바꿔 conftest 를 안 고치면 해당 시험 네 개가 실패하고, `wiring_*` fixture 만 고치면 test_wiring 이 통과하는지 본다.
-CI(`.github/workflows/ci.yml`)도 같은 스크립트를 조합별 job 으로 돌린다.
 
 ## 판
 

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import zipfile
 from pathlib import Path
@@ -158,6 +159,135 @@ def test_result_ok_fails_on_any_leak(cp: ModuleType) -> None:
         assert not cp.result_ok({**clean, key: ["x"]})
 
 
+def test_result_ok_fails_on_unstripped_or_elf_problems(cp: ModuleType) -> None:
+    """심볼 테이블이 남았거나 manylinux 를 벗어나는 ELF 도 실패."""
+    clean = {"leftovers": [], "unstripped": [], "elf_problems": [], "docstring_hits": []}
+    assert cp.result_ok({**clean, "path_hits": []})
+    assert not cp.result_ok({**clean, "path_hits": [], "unstripped": ["a.so"]})
+    assert not cp.result_ok({**clean, "path_hits": [], "elf_problems": ["x"]})
+
+
+def test_cross_extension_suffix_is_target_cpu(cp: ModuleType) -> None:
+    """호스트는 인터프리터 확장자, 다른 CPU 는 그 CPU 이름이 든 확장자(.pyd 와 섞이지 않음)."""
+    other = "aarch64" if cp.host_arch() != "aarch64" else "x86_64"
+    tag = f"cpython-{sys.version_info.major}{sys.version_info.minor}"
+    gil = "t" if sys.version_info >= (3, 13) and not sys._is_gil_enabled() else ""
+    assert cp.ext_suffix(None) == cp.EXTENSION_SUFFIXES[0]
+    assert cp.ext_suffix(cp.host_arch()) == cp.EXTENSION_SUFFIXES[0]
+    assert cp.ext_suffix(other) == f".{tag}{gil}-{other}-linux-gnu.so"
+    assert cp.is_cross(other) and not cp.is_cross(None)
+
+
+def test_find_extensions_by_target_suffix(cp: ModuleType, tmp_path: Path) -> None:
+    """대상 CPU 확장자만 확장 모듈로 셈."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    for name in ("a.cpython-315-aarch64-linux-gnu.so", "b.cpython-315-x86_64-linux-gnu.so"):
+        (pkg / name).write_bytes(b"")
+    found = cp.find_extensions(pkg, (".cpython-315-aarch64-linux-gnu.so",))
+    assert [p.name for p in found] == ["a.cpython-315-aarch64-linux-gnu.so"]
+
+
+def test_elf_problems_limits_to_manylinux_2_28(cp: ModuleType) -> None:
+    """외부 라이브러리와 glibc 2.28 초과만 사유로 셈(2.28 은 허용, 2.100 은 숫자 비교)."""
+    assert cp.elf_problems([], "2.17") == []
+    assert cp.elf_problems([], "2.28") == []
+    assert cp.elf_problems([], "") == []
+    assert len(cp.elf_problems([], "2.34")) == 1
+    assert len(cp.elf_problems([], "2.100")) == 1
+    assert cp.elf_problems(["libz.so.1"], "2.17") == ["외부 공유 라이브러리: libz.so.1"]
+
+
+def test_elf_requirements_parses_readelf(
+    cp: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """readelf -d·-V 출력에서 libc 계열 밖의 라이브러리와 최대 GLIBC 판을 뽑음."""
+    import subprocess
+
+    outputs = {
+        "-d": " 0x1 (NEEDED)  Shared library: [libc.so.6]\n"
+        " 0x1 (NEEDED)  Shared library: [libz.so.1]\n",
+        "-V": "  000002: 1 (GLIBC_2.17)\n  000003: 2 (GLIBC_2.9)\n  000004: 3 (GLIBC_2.28)\n",
+    }
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=outputs[cmd[1]], stderr="")
+
+    monkeypatch.setattr(cp.subprocess, "run", fake_run)
+    assert cp.elf_requirements([tmp_path / "a.so"]) == (["libz.so.1"], "2.28")
+
+
+def test_unstripped_objects_reads_section_names(
+    cp: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """readelf -S 의 섹션 이름으로 .symtab·.debug_* 가 남은 파일만 가려냄."""
+    import subprocess
+
+    sections = {
+        "clean.so": "  [ 1] .dynsym  DYNSYM\n  [ 2] .text  PROGBITS\n  [10] .dynstr  STRTAB\n",
+        "symtab.so": "  [ 1] .dynsym  DYNSYM\n  [28] .symtab  SYMTAB\n",
+        "debug.so": "  [ 1] .text  PROGBITS\n  [27] .debug_info  PROGBITS\n",
+    }
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=sections[Path(cmd[-1]).name], stderr="")
+
+    monkeypatch.setattr(cp.subprocess, "run", fake_run)
+    objs = [tmp_path / n for n in sections]
+    assert cp.unstripped_objects(objs) == ["symtab.so", "debug.so"]
+
+
+def test_pinned_cross_headers_match_interpreter_series(cp: ModuleType) -> None:
+    """고정 배포본(python-build-standalone): sha256 형식, 고정 판 번호, 실행 Python 과 같은 3.15."""
+    for arch, (name, digest) in cp.PBS_ARCHIVES.items():
+        assert len(digest) == 64 and set(digest) <= set("0123456789abcdef")
+        assert cp.PBS_TAG in name and f"-{arch}-unknown-linux-gnu-" in name
+        assert name.startswith("cpython-3.15.")
+
+
+def test_cross_include_dir_rejects_unknown_cpu(cp: ModuleType) -> None:
+    with pytest.raises(RuntimeError, match="미지원"):
+        cp.cross_include_dir("riscv64")
+
+
+def test_arch_option_validation(bw: ModuleType, capsys: pytest.CaptureFixture[str]) -> None:
+    """--arch 는 --platform-tag 와 함께 못 쓰고 중복도 사용법 오류(종료 코드 2)."""
+    assert bw.main(["--arch", "aarch64", "--platform-tag", "linux_aarch64"]) == 2
+    assert bw.main(["--arch", "aarch64", "--arch", "aarch64"]) == 2
+    with pytest.raises(SystemExit) as exc:
+        bw.main(["--arch", "riscv64"])
+    assert exc.value.code == 2
+    capsys.readouterr()
+
+
+@pytest.mark.skipif(
+    os.environ.get("E4_CROSS_TEST") != "1",
+    reason="교차 컴파일 시험은 ziglang·Cython 과 헤더 내려받기가 필요(E4_CROSS_TEST=1 로 켬)",
+)
+def test_cross_compile_aarch64_extension(cp: ModuleType, tmp_path: Path) -> None:
+    """x86_64 에서 aarch64 확장 모듈을 만들고 소스·심볼·glibc 하한을 검사."""
+    pytest.importorskip("Cython")
+    pytest.importorskip("ziglang")
+    root = tmp_path / "root"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text('"""패키지 설명 문장입니다."""\n', encoding="utf-8")
+    (root / "pkg" / "mod.py").write_text(
+        'def twice(x):\n    """두 배로 만드는 함수 설명."""\n    return x * 2\n', encoding="utf-8"
+    )
+    info = root / "pkg-0.1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Name: pkg\n\nbody\n", encoding="utf-8")
+    (info / "RECORD").write_text("", encoding="utf-8")
+    [result] = cp.compile_packages(root, [("pkg", "pkg")], 2, "aarch64")
+    assert cp.result_ok(result), result
+    suffix = cp.ext_suffix("aarch64")
+    assert sorted(p.name for p in (root / "pkg").iterdir()) == [
+        f"__init__{suffix}",
+        f"mod{suffix}",
+    ]
+    assert result["glibc_max"] and result["external_libs"] == []
+
+
 PYPROJECT = SCRIPTS.parent / "pyproject.toml"
 LINUX_NAME = (
     "rtsp_endpoint-0.1.1-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64"
@@ -202,20 +332,40 @@ def test_dist_deps_rejects_unpinned_or_foreign(dd: ModuleType, source: str) -> N
         dd.dist_deps(f"[tool.uv.sources]\n{source}\n")
 
 
+def test_platforms_have_linux_alias_and_both_cpus(dd: ModuleType) -> None:
+    assert set(dd.PLATFORM_SUFFIXES) == {"linux-x86_64", "linux-arm64", "windows"}
+    assert dd.PLATFORM_ALIASES == {"linux": "linux-x86_64"}
+    assert set(dd.PLATFORMS) == {"linux", "linux-x86_64", "linux-arm64", "windows"}
+    dep = dd.DistDep("a-b", "a_b", "O/r", "O/r-dist", "v1.0.0")
+    assert dep.pattern("linux") == dep.pattern("linux-x86_64")
+    assert "aarch64" in dep.pattern("linux-arm64") and "x86_64" not in dep.pattern("linux-arm64")
+
+
 def test_dist_deps_skips_non_git_sources(dd: ModuleType) -> None:
     assert dd.dist_deps('[tool.uv.sources]\nx = { path = "../x" }\n') == []
 
 
-@pytest.mark.parametrize(("platform", "name"), [("linux", LINUX_NAME), ("windows", WINDOWS_NAME)])
+ARM64_NAME = LINUX_NAME.replace("x86_64", "aarch64")
+
+
+@pytest.mark.parametrize(
+    ("platform", "name"),
+    [
+        ("linux", LINUX_NAME),
+        ("linux-x86_64", LINUX_NAME),
+        ("linux-arm64", ARM64_NAME),
+        ("windows", WINDOWS_NAME),
+    ],
+)
 def test_pick_sum_matches_release_names(
     dd: ModuleType, fw: ModuleType, platform: str, name: str
 ) -> None:
     """실제 endpoint v0.1.1 SHA256SUMS 의 파일 이름에서 플랫폼별로 정확히 하나."""
     dep = dd.DistDep("rtsp-endpoint", "rtsp_endpoint", "O/r", "O/r-dist", "v0.1.1")
-    sums = f"{'a' * 64}  {WINDOWS_NAME}\n{'b' * 64}  {LINUX_NAME}\n"
+    sums = f"{'a' * 64}  {WINDOWS_NAME}\n{'b' * 64}  {LINUX_NAME}\n{'c' * 64}  {ARM64_NAME}\n"
     digest, picked = fw.pick_sum(sums, dep.pattern(platform))
     assert picked == name
-    assert digest == ("a" if platform == "windows" else "b") * 64
+    assert digest == {WINDOWS_NAME: "a", LINUX_NAME: "b", ARM64_NAME: "c"}[name] * 64
     with pytest.raises(LookupError):
         fw.pick_sum("", dep.pattern(platform))
 
@@ -309,7 +459,18 @@ def test_fill_keeps_bom_and_replaces_all(ft: ModuleType, tmp_path: Path) -> None
     for name in ft.SCRIPTS:
         data = (tmp_path / name).read_bytes()
         assert b"__APP_TAG__" not in data and b"__TAG_" not in data
-        assert b"v9.9.9" in data
+        if name not in ft.COPY_SCRIPTS:
+            assert b"v9.9.9" in data
+
+
+def test_uninstall_scripts_are_copied_unchanged(ft: ModuleType, tmp_path: Path) -> None:
+    """제거 스크립트는 채울 태그가 없어 원본 그대로 복사하고, ps1 의 iex 사본은 BOM 만 뗌."""
+    assert ft.main(["--out", str(tmp_path), "--tag", "v9.9.9"]) == 0
+    for name in ("uninstall.sh", "uninstall.ps1"):
+        assert (tmp_path / name).read_bytes() == (SCRIPTS / name).read_bytes()
+    iex = (tmp_path / "uninstall-iex.ps1").read_bytes()
+    assert not iex.startswith(b"\xef\xbb\xbf")
+    assert iex == (SCRIPTS / "uninstall.ps1").read_bytes()[3:]
 
 
 def test_fill_writes_iex_copy_without_bom(ft: ModuleType, tmp_path: Path) -> None:

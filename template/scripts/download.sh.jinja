@@ -1,17 +1,17 @@
 {%- set env_prefix = app_name | upper | replace('-', '_') -%}
 #!/usr/bin/env sh
 # {{ app_name }} 오프라인 설치 묶음(zip) 만들기(인터넷 PC, Linux·macOS 셸): uv 를 준비하고 같은 판의 download.py 를 받아 실행
-# - 결과 zip 은 현재 폴더에 생김. OS 기본은 둘 다(all), 고르려면 --os linux|windows 또는 환경변수 OFFLINE_OS
+# - 결과 zip 은 현재 폴더에 생김. 플랫폼 기본은 셋 모두(all), 고르려면 --os linux-x86_64|linux-arm64|windows(linux 는 linux-x86_64 별칭) 또는 환경변수 OFFLINE_OS
 # - --check(또는 OFFLINE_CHECK=1): 받기 없이 Release 파일 구성만 확인(CI 가 깨진 download 를 거름)
 # - download.py 는 공개 배포 저장소 Release(https://github.com/{{ dist_repo }})에서 받음. 기준 주소는
 #   {{ env_prefix }}_DIST_URL 로 덮어씀(…/releases/download 에 해당, install.sh 와 같음, 시험·미러용)
 # 한 줄 실행(배포 저장소 main 의 이 파일): curl -fsSL https://github.com/{{ dist_repo }}/raw/main/download.sh | bash
 #   판 고정: curl -fsSL https://github.com/{{ dist_repo }}/releases/download/<태그>/download.sh | bash
-#   OS 고르기: `| OFFLINE_OS=linux bash` 또는 `| bash -s -- --os linux`
+#   OS 고르기: `| OFFLINE_OS=linux-arm64 bash` 또는 `| bash -s -- --os linux-arm64`
 # 자동으로 받는 것(실행 직전 stderr 에 한 줄씩 알림):
 # - uv 가 없으면 공식 설치 스크립트(https://astral.sh/uv/install.sh) 실행
 # - 같은 태그의 download.py(Release 첨부)
-# 사용: sh download.sh [--os linux|windows|all] [--out 폴더] [--check]   (종료 코드 0 성공, 1 실패, 2 사용법 오류)
+# 사용: sh download.sh [--os linux-x86_64|linux-arm64|windows|linux|all] [--out 폴더] [--check]   (종료 코드 0 성공, 1 실패, 2 사용법 오류)
 # 본문 전체를 main 함수로 감싸 맨 끝에서 호출(받다 끊긴 스크립트가 반쯤 실행되지 않게)
 set -eu
 

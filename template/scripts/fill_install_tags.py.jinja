@@ -12,6 +12,9 @@
   PS 5.1 iex 는 BOM 문자를 첫 줄 명령 이름으로 읽어 오류
 - ``download.sh``·``download.ps1``(오프라인 묶음 만들기 한 줄 실행)도 같은 방식으로 채움.
   판 태그 ``__APP_TAG__`` 만 있고 의존 자리표시는 없다(``download-iex.ps1`` 은 BOM 뗀 download.ps1)
+- ``uninstall.sh``·``uninstall.ps1`` 에는 채울 태그가 없어 치환 없이 그대로 복사하고
+  (자리표시가 남아 있으면 실패),
+  BOM 을 뗀 ``uninstall-iex.ps1`` 만 더 만든다
 - 결과는 stdout JSON. 종료 코드 0 성공, 1 실패, 2 사용법 오류
 
 예시:
@@ -35,11 +38,17 @@ from dist_deps import DistDep, dist_deps  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SCRIPTS = ("install.sh", "install.ps1")
 DOWNLOAD_SCRIPTS = ("download.sh", "download.ps1")
-SCRIPTS = INSTALL_SCRIPTS + DOWNLOAD_SCRIPTS
+# 채울 태그가 없어 그대로 복사하는 스크립트
+COPY_SCRIPTS = ("uninstall.sh", "uninstall.ps1")
+SCRIPTS = INSTALL_SCRIPTS + DOWNLOAD_SCRIPTS + COPY_SCRIPTS
 APP_PLACEHOLDER = "__APP_TAG__"
 LEFTOVER_RE = re.compile(rb"__TAG_[A-Za-z0-9_.-]+__")
 BOM = b"\xef\xbb\xbf"
-IEX_COPIES = {"install.ps1": "install-iex.ps1", "download.ps1": "download-iex.ps1"}
+IEX_COPIES = {
+    "install.ps1": "install-iex.ps1",
+    "download.ps1": "download-iex.ps1",
+    "uninstall.ps1": "uninstall-iex.ps1",
+}
 # 정식 vX.Y.Z(-rc1 같은 꼬리 허용) 또는 개발판 X.Y.Z.devN-g<sha>
 TAG_RE = re.compile(r"v\d+\.\d+\.\d+([.-]?[0-9A-Za-z.]+)?|\d+\.\d+\.\d+\.dev\d+-g[0-9a-f]{7,40}")
 
@@ -57,6 +66,13 @@ def fill(content: bytes, app_tag: str, deps: list[DistDep]) -> bytes:
     left = sorted({m.decode() for m in LEFTOVER_RE.findall(content)})
     if left:
         raise ValueError(f"pyproject 에 없는 의존 자리표시: {', '.join(left)}")
+    return content
+
+
+def copy_plain(content: bytes) -> bytes:
+    """치환 없는 복사(자리표시 ``__APP_TAG__``·``__TAG_*__`` 가 남으면 잘못된 파일이라 실패)."""
+    if APP_PLACEHOLDER.encode() in content or LEFTOVER_RE.search(content):
+        raise ValueError("채울 태그가 없는 스크립트에 자리표시가 있음")
     return content
 
 
@@ -93,9 +109,13 @@ def main(argv: list[str] | None = None) -> int:
         args.out.mkdir(parents=True, exist_ok=True)
         written = []
         for name in SCRIPTS:
-            # download 는 의존 자리표시가 없어 판 태그만 채우고 검사
-            file_deps = deps if name in INSTALL_SCRIPTS else []
-            data = fill((ROOT / "scripts" / name).read_bytes(), app, file_deps)
+            source = (ROOT / "scripts" / name).read_bytes()
+            if name in COPY_SCRIPTS:
+                data = copy_plain(source)
+            else:
+                # download 는 의존 자리표시가 없어 판 태그만 채우고 검사
+                file_deps = deps if name in INSTALL_SCRIPTS else []
+                data = fill(source, app, file_deps)
             (args.out / name).write_bytes(data)
             written.append(str(args.out / name))
             if name in IEX_COPIES:

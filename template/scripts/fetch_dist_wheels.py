@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from dist_deps import PLATFORM_SUFFIXES, DistDep, dist_deps  # noqa: E402
+from dist_deps import PLATFORMS, DistDep, dist_deps  # noqa: E402
 
 TIMEOUT = 60
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,13 +84,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="의존 dist wheel 을 공개 배포 저장소 Release 에서 받기(sha256 대조)",
         epilog=(
-            "예: python scripts/fetch_dist_wheels.py --platform linux --out /tmp/wheels\n"
+            "예: python scripts/fetch_dist_wheels.py --platform linux-arm64 --out /tmp/wheels\n"
             "    python scripts/fetch_dist_wheels.py --print-deps\n"
             "종료 코드: 0 성공, 1 실패, 2 사용법 오류"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--platform", choices=sorted(PLATFORM_SUFFIXES), default="linux")
+    parser.add_argument(
+        "--platform",
+        choices=PLATFORMS,
+        default="linux-x86_64",
+        help="linux-x86_64·linux-arm64·windows (linux 는 linux-x86_64 의 별칭)",
+    )
     parser.add_argument("--out", type=Path, default=Path("dist/wheels"), help="저장 폴더")
     parser.add_argument("--base-url", help="기준 주소(<기준>/<wheel 이름>/<태그>/…, 시험·미러용)")
     parser.add_argument(

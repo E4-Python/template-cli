@@ -12,4 +12,4 @@ jobs:
   title:
     uses: E4-Actions/workflows/.github/workflows/pr-title.yml@v1
     with:
-      runner: ${{ vars.RUNNER_LIGHT || 'ubuntu-latest' }}
+      runner: ${{ vars.RUNNER_LIGHT }}

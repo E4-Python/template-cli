@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 템플릿을 조합별로 생성해 생성물 검사(ruff check·ruff format --check·pytest·셸 문법·워크플로 YAML)를 돌린다.
+# 템플릿을 조합별로 생성해 생성물 검사(ruff check·ruff format --check·pytest·셸 문법·워크플로 YAML·actionlint)를 돌린다.
 # 사용: scripts/check_generated.sh [조합...]   조합: minimal config service docker sub update update-sub(기본 전부)
 #   sub: 설정+서비스+도커+앱 하위 명령(live,batch)
 #   update(-sub): minimal(하위 명령 live,batch) 생성·커밋 → copier update -d has_config=true → -d has_service=true,
@@ -40,8 +40,8 @@ install_env() {
     git_ci add -A
     git_ci commit -q -m "chore: 생성"
     uv venv -q --python "$python" .venv
-    python3 scripts/fetch_dist_wheels.py --platform linux --out wheels
-    uv pip install -q --python .venv/bin/python wheels/*.whl "pytest>=8.0" "ruff>=0.8" "pyyaml>=6.0"
+    python3 scripts/fetch_dist_wheels.py --platform linux-x86_64 --out wheels
+    uv pip install -q --python .venv/bin/python wheels/*.whl "pytest>=8.0" "pytest-xdist>=3.5" "ruff>=0.8" "pyyaml>=6.0"
     SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 uv pip install -q --python .venv/bin/python --no-deps -e .
   )
 }
@@ -51,7 +51,7 @@ run_checks() {
     cd "$1"
     .venv/bin/ruff check .
     .venv/bin/ruff format --check .
-    .venv/bin/python -m pytest -q
+    .venv/bin/python -m pytest -q -n auto
   )
 }
 
@@ -141,17 +141,19 @@ check_one() {
   fi
   # 배포 저장소 README 원본(생성물 .gitignore 의 /dist/* 예외. 템플릿 쪽에서도 ignore 에 걸려 빠지기 쉬움)
   test -f "$dest/dist/README.md"
-  # 오프라인 묶음 만들기(download 셋)·설치 래퍼 둘·설치 확인(offline_check), release.yml 첨부·dist_expect·dist_branch_files 에 반영
+  # 오프라인 묶음 만들기(download 셋)·설치·제거 스크립트·설치 확인(offline_check), release.yml 첨부·dist_expect·dist_branch_files 에 반영
   local f
-  for f in download.py download.sh download.ps1 install-offline.sh install-offline.ps1 offline_check.py; do
+  for f in download.py download.sh download.ps1 setup.sh setup.ps1 uninstall.sh uninstall.ps1 offline_check.py; do
     test -f "$dest/scripts/$f"
   done
   # 오프라인 설치 확인 워크플로(실제 실행은 앱 저장소 PR 이 함: 템플릿 저장소에는 Release 가 없음)
   test -f "$dest/.github/workflows/offline-check.yml"
   grep -q 'scripts/offline_check.py' "$dest/.github/workflows/offline-check.yml"
   for f in assets/download.sh assets/download.ps1 assets/download-iex.ps1 assets/download.py \
-    assets/install-offline.sh assets/install-offline.ps1 'download-iex.ps1=download.ps1' \
-    '^        download.py$' '^        install-offline.ps1$'; do
+    assets/setup.sh assets/setup.ps1 'download-iex.ps1=download.ps1' \
+    assets/uninstall.sh assets/uninstall.ps1 assets/uninstall-iex.ps1 'uninstall-iex.ps1=uninstall.ps1' \
+    '^        download.py$' '^        setup.ps1$' '^        uninstall.sh$' 'manylinux\*_aarch64.whl' 'linux_arm64: true' \
+    '--os all --check'; do
     grep -q -- "$f" "$dest/.github/workflows/release.yml" || { echo "[$combo] release.yml 에 $f 없음" >&2; exit 1; }
   done
   if [ "$combo" = minimal ]; then
@@ -169,6 +171,12 @@ check_one() {
     uv run --quiet --no-project --with pyyaml python -c \
       'import sys, yaml; yaml.safe_load(open(sys.argv[1], encoding="utf-8"))' "$f"
   done
+  # 워크플로 문법·식·권한과 안의 셸 스크립트(shellcheck): GitHub 호스트 러너 라벨이 어디에도 없어야 함
+  (cd "$dest" && uv run --quiet --no-project --with actionlint-py --with shellcheck-py actionlint .github/workflows/*.yml)
+  if grep -rnE 'ubuntu-|windows-latest|macos-' "$dest/.github"; then
+    echo "[$combo] 워크플로에 GitHub 호스트 러너 라벨이 남음" >&2
+    exit 1
+  fi
   # Dockerfile 규칙 검사(빌드는 안 함: uv.lock 이 비공개 git 의존이라 생성 직후에는 못 만듦)
   if [ -f "$dest/Dockerfile" ] && command -v docker >/dev/null; then
     docker build --check "$dest"

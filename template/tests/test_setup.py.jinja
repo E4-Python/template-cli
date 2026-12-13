@@ -1,4 +1,4 @@
-"""scripts/install-offline.sh(오프라인 설치 래퍼) 시험: 가짜 uv·install.sh 로 환경변수·판 비교 확인.
+"""scripts/setup.sh(오프라인 설치·업데이트) 시험: 가짜 uv·files/install.sh 로 환경변수·판 비교 확인.
 
 공백·한글이 든 묶음 경로로 돌린다. 설치본 시험(tests 만 복사)에서는 scripts 가 없어 건너뜀.
 """
@@ -15,8 +15,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-WRAPPER = ROOT / "scripts" / "install-offline.sh"
-WRAPPER_PS1 = ROOT / "scripts" / "install-offline.ps1"
+WRAPPER = ROOT / "scripts" / "setup.sh"
+WRAPPER_PS1 = ROOT / "scripts" / "setup.ps1"
 pytestmark = pytest.mark.skipif(
     not WRAPPER.is_file() or shutil.which("sh") is None or platform.system() != "Linux",
     reason="scripts 폴더 없음(설치본 시험) 또는 Linux sh 없음",
@@ -41,6 +41,7 @@ APP_TAG="v1.2.0"
   echo "OVERRIDE=${UV_OVERRIDE:-}"
   echo "PATH0=${PATH%%:*}"
   echo "ARG0=$0"
+  echo "ARGS=$*"
 } >> "$FAKE_LOG"
 exit "${FAKE_INSTALL_RC:-0}"
 """
@@ -64,15 +65,17 @@ class Setup:
         self.fakebin = tmp_path / "fakebin"  # PATH 에 이미 있는 uv
         self.toolbin = tmp_path / "toolbin"  # uv tool dir --bin
         self.log = tmp_path / "fake.log"
-        for folder in (self.bundle / "uv", self.bundle / "wheels", self.bundle / "python"):
+        # 묶음 배치: 맨 위 setup·SHA256SUMS, 나머지는 files/
+        self.files = self.bundle / "files"
+        for folder in (self.files / "uv", self.files / "wheels", self.files / "python"):
             folder.mkdir(parents=True)
         for folder in (self.home, self.fakebin, self.toolbin):
             folder.mkdir()
         self.log.write_text("", encoding="utf-8")
-        self.write(self.bundle / "uv" / "uv", FAKE_UV.replace("UVBIN", "BUNDLEUV"), 0o755)
-        self.write(self.bundle / "install.sh", FAKE_INSTALL, 0o644)
-        self.write(self.bundle / "wheels" / "dep.whl", "wheel", 0o644)
-        shutil.copy(WRAPPER, self.bundle / "install-offline.sh")
+        self.write(self.files / "uv" / "uv", FAKE_UV.replace("UVBIN", "BUNDLEUV"), 0o755)
+        self.write(self.files / "install.sh", FAKE_INSTALL, 0o644)
+        self.write(self.files / "wheels" / "dep.whl", "wheel", 0o644)
+        shutil.copy(WRAPPER, self.bundle / "setup.sh")
         self.seal()
 
     @staticmethod
@@ -112,7 +115,7 @@ class Setup:
             **env,
         }
         return subprocess.run(
-            ["sh", str(self.bundle / "install-offline.sh"), *args],
+            ["sh", str(self.bundle / "setup.sh"), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -138,10 +141,10 @@ def test_sets_env_for_space_and_korean_path_and_runs_install_as_file(env: Setup)
     # 한글은 퍼센트 인코딩, 공백은 %20, / 는 유지
     assert "묶음" not in log.split("MIRROR=")[1].splitlines()[0]
     assert "MIRROR=file://" in log and "%20" in log and "/python" in log
-    assert f"ARG0={env.bundle}/install.sh" in log
+    assert f"ARG0={env.files}/install.sh" in log
     assert "OFFLINE=1" in log
     assert "LINKS=file://" in log and log.split("LINKS=")[1].splitlines()[0].endswith("/wheels")
-    assert f"PATH0={env.bundle}/uv" in log
+    assert f"PATH0={env.files}/uv" in log
     assert "OVERRIDE=\n" in log  # overrides.txt 가 없으면 설정하지 않음
     assert log.split("MIRROR=")[1].splitlines()[0].count("%20") == 3
 
@@ -151,11 +154,11 @@ def test_mirror_decodes_back_to_bundle_python_dir(env: Setup) -> None:
 
     env.run()
     mirror = env.log_text().split("MIRROR=")[1].splitlines()[0]
-    assert unquote(urlparse(mirror).path) == f"{env.bundle}/python"
+    assert unquote(urlparse(mirror).path) == f"{env.files}/python"
 
 
 def test_overrides_env_set_only_when_file_exists(env: Setup) -> None:
-    env.write(env.bundle / "overrides.txt", "opencv-python ; sys_platform == 'never'\n", 0o644)
+    env.write(env.files / "overrides.txt", "opencv-python ; sys_platform == 'never'\n", 0o644)
     env.seal()
     result = env.run()
     assert result.returncode == 0, result.stderr
@@ -171,15 +174,15 @@ def test_install_exit_code_is_passed_through(env: Setup, code: int) -> None:
 
 
 def test_sums_mismatch_fails_before_install(env: Setup) -> None:
-    (env.bundle / "wheels" / "dep.whl").write_text("tampered", encoding="utf-8")
+    (env.files / "wheels" / "dep.whl").write_text("tampered", encoding="utf-8")
     result = env.run()
     assert result.returncode == 1
-    assert "sha256 불일치" in result.stderr and "wheels/dep.whl" in result.stderr
+    assert "sha256 불일치" in result.stderr and "files/wheels/dep.whl" in result.stderr
     assert "INSTALL" not in env.log_text()
 
 
 def test_missing_file_and_missing_sums_fail(env: Setup) -> None:
-    (env.bundle / "wheels" / "dep.whl").unlink()
+    (env.files / "wheels" / "dep.whl").unlink()
     assert env.run().returncode == 1
     (env.bundle / "SHA256SUMS").unlink()
     result = env.run()
@@ -207,7 +210,7 @@ def test_does_not_overwrite_existing_uv(env: Setup) -> None:
     assert not (env.home / ".local" / "bin" / "uv").exists()
     assert "tool update-shell" not in env.log_text()
     # 이미 uv 가 있어도 이번 설치는 묶음 uv 를 앞에 둠
-    assert f"PATH0={env.bundle}/uv" in env.log_text()
+    assert f"PATH0={env.files}/uv" in env.log_text()
 
 
 def test_keeps_uv_already_in_target_dir_when_not_on_path(env: Setup) -> None:
@@ -253,6 +256,15 @@ def test_version_table(
         assert "1.10.0" in result.stderr and "1.2.0" in result.stderr
 
 
+def test_force_is_passed_to_install_and_absent_otherwise(env: Setup) -> None:
+    """setup --force 는 install.sh --force(전체 재설치)로 넘기고, 그냥 실행하면 넘기지 않음."""
+    assert env.run().returncode == 0
+    assert "ARGS=\n" in env.log_text()
+    env.log.write_text("", encoding="utf-8")
+    assert env.run("--force").returncode == 0
+    assert "ARGS=--force\n" in env.log_text()
+
+
 def test_unreadable_version_command_warns_and_installs(env: Setup) -> None:
     env.installed("", exit_code=1)
     result = env.run()
@@ -272,6 +284,7 @@ def test_ps1_wrapper_has_bom_and_same_env_names() -> None:
         "UV_OFFLINE",
         "UV_OVERRIDE",
         "-Force",
+        "--force",
     ):
         assert token in text, token
     assert "[version]" in text and "SHA256SUMS" in text
@@ -298,8 +311,8 @@ def test_ps1_wrapper_vc_runtime_section_is_gated_and_ordered() -> None:
 
 
 def _add_data(env: Setup, rel: str = "models/m.pt", text: str = "weights") -> None:
-    (env.bundle / "data" / rel).parent.mkdir(parents=True, exist_ok=True)
-    env.write(env.bundle / "data" / rel, text, 0o644)
+    (env.files / "data" / rel).parent.mkdir(parents=True, exist_ok=True)
+    env.write(env.files / "data" / rel, text, 0o644)
     env.seal()
 
 
@@ -345,11 +358,12 @@ def test_bundle_without_data_does_not_create_data_dir(env: Setup) -> None:
 
 
 def test_data_path_outside_data_is_rejected(env: Setup) -> None:
-    """SHA256SUMS 의 data/ 줄에 `..` 가 있으면 복사하지 않고 실패."""
+    """SHA256SUMS 의 files/data/ 줄에 `..` 가 있으면 복사하지 않고 실패."""
     _add_data(env)
     sums = env.bundle / "SHA256SUMS"
+    bad_line = f"{hashlib.sha256(b'x').hexdigest()}  files/data/../evil\n"
     sums.write_text(
-        sums.read_text(encoding="utf-8") + f"{hashlib.sha256(b'x').hexdigest()}  data/../evil\n",
+        sums.read_text(encoding="utf-8") + bad_line,
         encoding="utf-8",
         newline="\n",
     )

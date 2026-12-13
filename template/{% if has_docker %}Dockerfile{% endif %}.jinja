@@ -2,10 +2,16 @@
 # {{ app_name }} 이미지: 다단계 빌드, 비 root(UID/GID 10001), 런타임에 pip·빌드 도구 없음
 # 패키지는 Cython 확장 모듈(.so, strip 적용)로만 들어감(소스 .py·.c·.pyc·.pyi 없음)
 # 단계: builder(wheel 빌드·설치) → runtime(배포 이미지) → test(컴파일 산출물 시험, --target test) → 기본 타깃 runtime
-# 확장 모듈: {{ app_name }} 는 scripts/build_cython_wheels.py 가 만든 플랫폼 wheel(Windows·Linux 배포 wheel 과 같은 경로),
+# 확장 모듈: {{ app_name }} 는 scripts/build_cython_wheels.py 가 만든 플랫폼 wheel(Windows·Linux 배포 wheel 과 같은 경로).
+# wheel: 공용 워크플로(docker-image)가 BuildKit named context `wheels`(<CPU>/*.whl, CPU=amd64·arm64)로 미리 교차 컴파일한 wheel 을 넘기면
+# 컴파일 없이 TARGETARCH 에 맞는 것만 설치하고, 없으면(일반 `docker build .`) 이 안에서 컴파일한다
+# (기본값인 빈 스테이지가 `--build-context wheels=...` 로 대체됨).
 # 의존 dist wheel({{ dist_deps | map(attribute='name') | join('·') }})은 공개 배포 저장소(<소스 저장소>-dist) Release 의 manylinux wheel
 # (목록·태그는 pyproject.toml [tool.uv.sources] 한 곳, scripts/fetch_dist_wheels.py 가 SHA256SUMS 대조 뒤 받음)
+FROM scratch AS wheels
+
 FROM python:3.15-slim AS builder
+ARG TARGETARCH
 ENV UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
     UV_PYTHON=/usr/local/bin/python3.15 \
@@ -14,10 +20,7 @@ ENV UV_LINK_MODE=copy \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 # Cython·setuptools·wheel 고정 버전은 빌드 스크립트 PEP 723 헤더 한 곳에만 둠(여기는 uv 만)
-RUN apt-get update \
- && apt-get install -y --no-install-recommends gcc libc6-dev \
- && rm -rf /var/lib/apt/lists/* \
- && pip install uv==0.13.13
+RUN pip install uv==0.13.13
 WORKDIR /src
 # 제3자 의존성 계층(pyproject.toml·uv.lock 만 필요, 소스가 바뀌어도 재사용): uv.lock 의 해시 고정 목록 설치.
 # 의존 dist wheel(비공개 git 의존)은 목록에서 빼고 아래에서 확장 모듈 wheel 로 설치
@@ -38,11 +41,25 @@ COPY src ./src
 ARG VERSION=0.0.0.dev0
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
 # 의존 dist wheel 은 공개 배포 저장소에서 받으므로 토큰(BuildKit secret)이 필요 없음.
-# 앱 wheel 빌드(CFLAGS -g0: 디버그 정보 없음, 스크립트 기본 병렬 최대 4) → 모든 wheel 을 의존성 없이(--no-deps) 설치
-RUN python scripts/fetch_dist_wheels.py --platform linux --out /tmp/wheels \
- && CFLAGS="-g0 -O2" uv run --script scripts/build_cython_wheels.py --out /tmp/wheels \
- && uv pip install --python /opt/venv/bin/python --no-deps /tmp/wheels/*.whl \
- && rm -rf /tmp/wheels "$UV_CACHE_DIR"
+# 이 이미지의 CPU(TARGETARCH, 없으면 dpkg 가 답한 값)에 맞는 의존 wheel 을 받고, 앱 wheel 은 미리 만든 것(wheels/<CPU>)이 있으면 그것을,
+# 없으면 이 안에서 컴파일(CFLAGS -g0: 디버그 정보 없음, 스크립트 기본 병렬 최대 4)한 뒤 모든 wheel 을 의존성 없이(--no-deps) 설치
+RUN --mount=from=wheels,target=/prebuilt \
+    set -eu; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in arm64) plat=linux-arm64 ;; amd64) plat=linux-x86_64 ;; *) echo "지원하지 않는 CPU: $arch" >&2; exit 1 ;; esac; \
+    python scripts/fetch_dist_wheels.py --platform "$plat" --out /tmp/wheels; \
+    if ls /prebuilt/"$arch"/*.whl >/dev/null 2>&1; then \
+      echo "미리 만든 wheel 설치($arch)"; \
+      cp /prebuilt/"$arch"/*.whl /tmp/wheels/; \
+    else \
+      echo "wheel 컨텍스트 없음: 직접 빌드($arch)"; \
+      apt-get update; \
+      apt-get install -y --no-install-recommends gcc libc6-dev binutils; \
+      rm -rf /var/lib/apt/lists/*; \
+      CFLAGS="-g0 -O2" uv run --script scripts/build_cython_wheels.py --out /tmp/wheels; \
+    fi; \
+    uv pip install --python /opt/venv/bin/python --no-deps /tmp/wheels/*.whl; \
+    rm -rf /tmp/wheels "$UV_CACHE_DIR"
 # 런타임에 쓰지 않는 파일 제거: 테스트·타입 스텁·정적 라이브러리·바이트코드·설치 도구
 # (dist-info 는 제3자 LICENSE 를 담고 있어 건드리지 않음. 맞은 폴더는 prune 으로 내려가지 않음)
 RUN find /opt/venv \( -name '*.dist-info' -prune \) -o \

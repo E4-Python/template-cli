@@ -121,6 +121,10 @@ COPY --chown=${UID}:${GID} tests /work/tests
 # --- 앱 고유 끝 ---
 USER ${UID}:${GID}
 WORKDIR /work
+# 시험 단계만 바이트코드 캐시 사용(런타임 이미지 설정은 그대로): 베이스 이미지의 표준 라이브러리에도 .pyc 가 없어
+# 자식 프로세스마다 다시 컴파일하고, aarch64 에뮬레이션에서는 첫 import 만 30초를 넘겨 기동 대기 시험이 실패한다
+ENV PYTHONDONTWRITEBYTECODE= \
+    PYTHONPYCACHEPREFIX=/tmp/pycache
 # 소스가 아니라 .so 를 시험하는지 먼저 단언
 RUN python -c "import importlib, pkgutil, {{ ([package_name] + wheels) | join(', ') }}; \
 mods = [m for p in ({{ ([package_name] + wheels) | join(', ') }}) for m in [p] + [importlib.import_module(p.__name__ + '.' + i.name) for i in pkgutil.iter_modules(p.__path__)]]; \

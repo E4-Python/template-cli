@@ -250,6 +250,8 @@
 # 토큰 없이 받는다(목록·태그는 pyproject [tool.uv.sources] 한 곳, scripts/fetch_dist_wheels.py).
 # 정식판 Release 는 공개 배포 저장소 {{ dist_repo }} 로 복사된다(시크릿 DIST_APP_ID·DIST_APP_PRIVATE_KEY, 조직 GitHub App). 설치 스크립트는 거기서 로그인 없이 받는다(한 줄 설치 주소는 그 저장소 main 의 raw 파일, smoke 통과 뒤 승격).
 name: release
+# dry run 은 Release 를 만들지 않는다. offline-check 가 이 이름을 보고 건너뛴다(빈 값이면 GitHub 기본 이름)
+run-name: {% raw %}${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'release (dry run)' || '' }}{% endraw %}
 
 on:
   push:

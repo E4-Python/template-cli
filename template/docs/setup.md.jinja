@@ -94,7 +94,7 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
 
 인터넷이 없는 PC 에는 인터넷 PC 에서 필요한 파일을 zip 하나로 모아 USB 로 옮겨 설치한다. 정식판(`vX.Y.Z`)만 지원한다
 (개발판 Release 는 비공개 소스 저장소에만 있음). zip 에는 앱·의존 dist wheel, 제3자 wheel, uv, uv 관리형 Python 3.15, 설치 스크립트와 래퍼
-(`install-offline.sh`·`install-offline.ps1`), 묶음 안 파일 해시 `SHA256SUMS` 가 들어 있다.
+(`setup.sh`·`setup.ps1`), 묶음 안 파일 해시 `SHA256SUMS` 가 들어 있다.
 
 **1. 인터넷 PC 에서 만들기**(uv 가 없으면 스크립트가 설치한다)
 
@@ -130,7 +130,7 @@ sha256sum -c <zip>.sha256          # Windows: (Get-FileHash <zip>).Hash 가 .sha
 
   ```sh
   unzip {{ app_name }}-offline-<태그>-linux.zip && cd {{ app_name }}-offline-<태그>-linux
-  sh install-offline.sh
+  sh setup.sh
   ```
 
 - Windows(x64):
@@ -138,7 +138,7 @@ sha256sum -c <zip>.sha256          # Windows: (Get-FileHash <zip>).Hash 가 .sha
   ```powershell
   Expand-Archive {{ app_name }}-offline-<태그>-windows.zip .
   cd {{ app_name }}-offline-<태그>-windows
-  powershell -ExecutionPolicy Bypass -File install-offline.ps1
+  powershell -ExecutionPolicy Bypass -File setup.ps1
   ```
 
 래퍼 동작:

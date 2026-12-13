@@ -175,3 +175,175 @@ def test_crlf_sums_file_is_accepted(server: tuple[Path, str]) -> None:
     _publish(root, "app", TAG, {APP_WHEEL: rec}, f"{_sha(rec)}  {APP_WHEEL}\r\n")
     result = _run(base)
     assert f"sha256 확인: {APP_WHEEL}" in result.stderr
+
+
+# ---- 폴더 wheel + 가짜 uv: 재설치 범위·첫 설치 설정 생성
+
+APP = "{{ app_name }}"
+ENV_PREFIX = "{{ app_name | upper | replace('-', '_') }}"
+FORCE_ENV = f"{ENV_PREFIX}_FORCE"
+
+FAKE_UV = """#!/bin/sh
+echo "uv $*" >> "$FAKE_LOG"
+case "$1 $2" in
+  "tool dir")
+    if [ "${3:-}" = --bin ]; then echo "$FAKE_BIN"; else echo "$FAKE_TOOLS"; fi ;;
+  "python list") echo "cpython-3.15.2-linux-x86_64-gnu    <download available>" ;;
+  "tool install")
+    mkdir -p "$FAKE_TOOLS/$FAKE_APP/bin" "$FAKE_BIN"
+    printf '#!/bin/sh\\necho "final 3.15.2"\\n' > "$FAKE_TOOLS/$FAKE_APP/bin/python"
+    printf '#!/bin/sh\\necho "APPRUN $*" >> "$FAKE_LOG"\\nexit 0\\n' > "$FAKE_BIN/$FAKE_APP"
+    chmod +x "$FAKE_TOOLS/$FAKE_APP/bin/python" "$FAKE_BIN/$FAKE_APP" ;;
+esac
+exit 0
+"""
+FAKE_SYSTEMCTL = "#!/bin/sh\nexit 0\n"
+
+
+class InstallEnv:
+    """폴더 wheel 로 install.sh 를 파일 실행하는 시험 환경(가짜 uv·systemctl, 임시 HOME)."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.root = tmp_path
+        self.folder = tmp_path / "pkg"
+        self.home = tmp_path / "home"
+        self.fakebin = tmp_path / "fakebin"
+        self.tools = tmp_path / "tools"
+        self.toolbin = tmp_path / "toolbin"
+        self.log = tmp_path / "fake.log"
+        for folder in (self.folder, self.home, self.fakebin, self.tools, self.toolbin):
+            folder.mkdir()
+        self.log.write_text("", encoding="utf-8")
+        script = INSTALL_SH.read_text(encoding="utf-8").replace("__APP_TAG__", TAG)
+        for name, _wheel in DEPS:
+            script = script.replace(f"__TAG_{name}__", TAG)
+        (self.folder / "install.sh").write_text(script, encoding="utf-8", newline="\n")
+        for wheel in ("{{ app_name | replace('-', '_') }}", *(w for _, w in DEPS)):
+            (self.folder / _dep_wheel(wheel)).write_bytes(b"wheel")
+        for name, body in (("uv", FAKE_UV), ("systemctl", FAKE_SYSTEMCTL)):
+            path = self.fakebin / name
+            path.write_text(body, encoding="utf-8", newline="\n")
+            path.chmod(0o755)
+
+    def run(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        base = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("XDG_CONFIG_HOME", "CONFIG_FILE", f"{ENV_PREFIX}_CONFIG", FORCE_ENV)
+        }
+        run_env = {
+            **base,
+            "HOME": str(self.home),
+            "PATH": f"{self.fakebin}:/usr/bin:/bin",
+            "FAKE_LOG": str(self.log),
+            "FAKE_BIN": str(self.toolbin),
+            "FAKE_TOOLS": str(self.tools),
+            "FAKE_APP": APP,
+            **env,
+        }
+        return subprocess.run(
+            ["sh", str(self.folder / "install.sh"), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=run_env,
+            timeout=60,
+            check=False,
+        )
+
+    def install_line(self) -> list[str]:
+        """기록된 `uv tool install` 호출의 인자(없으면 빈 목록)."""
+        for line in self.log.read_text(encoding="utf-8").splitlines():
+            if line.startswith("uv tool install "):
+                return line.split()[3:]
+        return []
+
+    def calls(self, prefix: str) -> int:
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        return sum(1 for line in lines if line.startswith(prefix))
+
+    def existing_install(self) -> None:
+        """이미 설치된 앱 실행 파일."""
+        self.toolbin.mkdir(exist_ok=True)
+        exe = self.toolbin / APP
+        exe.write_text('#!/bin/sh\necho "APPRUN $*" >> "$FAKE_LOG"\n', encoding="utf-8")
+        exe.chmod(0o755)
+
+
+@pytest.fixture
+def inst(tmp_path: Path) -> InstallEnv:
+    return InstallEnv(tmp_path)
+
+
+def _reinstalled(args: list[str]) -> list[str]:
+    return [args[i + 1] for i, a in enumerate(args) if a == "--reinstall-package"]
+
+
+def test_update_reinstalls_only_our_packages(inst: InstallEnv) -> None:
+    """기본은 앱·의존 dist wheel 만 --reinstall-package, 전체 --reinstall 은 쓰지 않음."""
+    inst.existing_install()
+    result = inst.run()
+    assert result.returncode == 0, result.stderr
+    args = inst.install_line()
+    assert "--reinstall" not in args
+    assert sorted(_reinstalled(args)) == sorted(["{{ app_name | replace('-', '_') }}", *(w for _, w in DEPS)])
+
+
+@pytest.mark.parametrize("how", ["flag", "env"])
+def test_force_reinstalls_everything(inst: InstallEnv, how: str) -> None:
+    inst.existing_install()
+    result = inst.run("--force") if how == "flag" else inst.run(**{FORCE_ENV: "1"})
+    assert result.returncode == 0, result.stderr
+    args = inst.install_line()
+    assert "--reinstall" in args and not _reinstalled(args)
+    assert "전체 다시 설치" in result.stderr
+
+
+def test_unknown_option_is_usage_error_before_any_uv_call(inst: InstallEnv) -> None:
+    result = inst.run("--bogus")
+    assert result.returncode == 2
+    assert inst.calls("uv ") == 0
+{%- if has_config %}
+
+
+def test_first_install_creates_config_after_install(inst: InstallEnv) -> None:
+    result = inst.run()
+    assert result.returncode == 0, result.stderr
+    log = inst.log.read_text(encoding="utf-8").splitlines()
+    assert log.index("APPRUN init") > max(
+        i for i, line in enumerate(log) if line.startswith("uv tool install ")
+    )
+    assert inst.calls("APPRUN init") == 1
+    assert "다음:" in result.stderr and "config.yaml" in result.stderr
+    assert "업데이트 완료" not in result.stderr
+
+
+@pytest.mark.parametrize("case", ["exe", "config", "app_env", "generic_env"])
+def test_no_config_is_created_unless_first_install(
+    inst: InstallEnv, tmp_path: Path, case: str
+) -> None:
+    """실행 파일·설정 파일·설정 환경변수 중 하나라도 있으면 init 을 부르지 않음(업데이트)."""
+    env: dict[str, str] = {}
+    if case == "exe":
+        inst.existing_install()
+    elif case == "config":
+        cfg = inst.home / ".config" / APP
+        cfg.mkdir(parents=True)
+        (cfg / "config.yaml").write_text("x: 1\n", encoding="utf-8")
+    elif case == "app_env":
+        env[f"{ENV_PREFIX}_CONFIG"] = str(tmp_path / "c.yaml")
+    else:
+        env["CONFIG_FILE"] = str(tmp_path / "c.yaml")
+    result = inst.run(**env)
+    assert result.returncode == 0, result.stderr
+    assert inst.calls("APPRUN init") == 0
+    assert "업데이트 완료" in result.stderr
+
+
+def test_first_install_judged_before_uv_tool_install(inst: InstallEnv) -> None:
+    """uv tool install 이 실행 파일을 만들지만 첫 설치 판정은 그 전에 끝나 init 이 불림."""
+    assert not (inst.toolbin / APP).exists()
+    assert inst.run().returncode == 0
+    assert (inst.toolbin / APP).exists()
+    assert inst.calls("APPRUN init") == 1
+{%- endif %}

@@ -1,7 +1,10 @@
-﻿# {{ app_name }} 오프라인 설치 래퍼(Windows x64): 풀린 묶음 폴더 안의 install.ps1 을 인터넷 없이 실행
+﻿# {{ app_name }} 오프라인 설치·업데이트(Windows x64): 풀린 묶음 폴더의 files\install.ps1 을 인터넷 없이 실행
 # - 묶음은 인터넷 PC 에서 download.ps1(download.py)로 만든 zip 이고, 풀린 폴더에서
-#   powershell -ExecutionPolicy Bypass -File install-offline.ps1 [-Force] 로 실행
-# - 하는 일: SHA256SUMS 로 풀린 파일 대조 → data\ 가 있으면 user_data_dir 로 복사 → 판 비교(표 아래) → uv·Python·wheel 을 묶음에서 쓰게 환경변수를 정하고 install.ps1 실행
+#   powershell -ExecutionPolicy Bypass -File setup.ps1 [-Force] 로 실행
+# - 묶음 배치: 맨 위는 setup.ps1·uninstall.ps1·SHA256SUMS, 나머지(install.ps1·wheel·uv·python·data·vcredist)는 files\ 아래
+# - 업데이트도 새 묶음에서 같은 명령. -Force 는 install.ps1 에 --force(전체 재설치)로 넘김(그대로 두면 바뀐 패키지만 설치)
+# - 제거는 같은 폴더의 uninstall.ps1
+# - 하는 일: SHA256SUMS 로 풀린 파일 대조 → files\data\ 가 있으면 user_data_dir 로 복사 → 판 비교(표 아래) → uv·Python·wheel 을 묶음에서 쓰게 환경변수를 정하고 install.ps1 실행
 # - 이번 설치는 늘 묶음의 uv 로 함(install.ps1 이 고르는 Python 3.15 패치판이 묶음에 든 판과 맞아야 해서)
 # - PATH 에도 %USERPROFILE%\.local\bin\uv.exe 에도 uv 가 없을 때만 묶음의 uv 를 거기에 복사하고 uv tool update-shell 실행(이미 있는 uv 는 덮어쓰지 않고 update-shell 도 안 함)
 # - 판 비교(설치된 {{ app_name }} -v ↔ 묶음 install.ps1 의 판): 미설치·묶음이 새 판이면 설치, 같으면 건너뜀, 묶음이 옛 판이면 거부
@@ -34,6 +37,8 @@ function Get-PathOrUri([string]$Path) {
 }
 
 $D = Split-Path -Parent $MyInvocation.MyCommand.Path
+# 묶음 내용 폴더(install.ps1·wheel·uv·python·data·vcredist)
+$F = Join-Path $D 'files'
 
 # 1) 풀린 파일 대조
 $sumsFile = Join-Path $D 'SHA256SUMS'
@@ -51,26 +56,26 @@ foreach ($line in (Get-Content -LiteralPath $sumsFile -Encoding UTF8)) {
 }
 Note "묶음 파일 대조 완료: $checked 개"
 
-$installScript = Join-Path $D 'install.ps1'
-$bundleUv = Join-Path $D 'uv\uv.exe'
-if (-not (Test-Path -LiteralPath $installScript)) { Fail "install.ps1 없음: 이 묶음은 Windows 용이 아닐 수 있음($D)" }
+$installScript = Join-Path $F 'install.ps1'
+$bundleUv = Join-Path $F 'uv\uv.exe'
+if (-not (Test-Path -LiteralPath $installScript)) { Fail "files\install.ps1 없음: 이 묶음은 Windows 용이 아닐 수 있음($D)" }
 if (-not (Test-Path -LiteralPath $bundleUv)) { Fail "묶음 uv 없음: $bundleUv" }
 
 # 1-1) 데이터 파일(data\, 모델 가중치 등)을 user_data_dir 로 복사: 판 비교·"이미 설치됨" 종료보다 앞이라 같은 판 재실행에도 되살아남
 #  - 대상 %LOCALAPPDATA%\<앱>(비면 %USERPROFILE%\AppData\Local, e4cli user_data_dir 규칙), 같은 해시면 건너뛰고 다르면 덮어씀(이름 출력)
 #  - SHA256SUMS 로 이미 대조된 파일만 복사하고, data/ 아래 경로가 아니면 거부
-if (Test-Path -LiteralPath (Join-Path $D 'data')) {
+if (Test-Path -LiteralPath (Join-Path $F 'data')) {
     $localApp = $env:LOCALAPPDATA
     if (-not $localApp) { $localApp = Join-Path $env:USERPROFILE 'AppData\Local' }
     $dataDir = Join-Path $localApp $App
     $copied = 0
     $skipped = 0
     foreach ($line in (Get-Content -LiteralPath $sumsFile -Encoding UTF8)) {
-        if ($line -notmatch '^([0-9A-Fa-f]{64})\s+\*?(data/.+?)\s*$') { continue }
+        if ($line -notmatch '^([0-9A-Fa-f]{64})\s+\*?(files/data/.+?)\s*$') { continue }
         $want = $Matches[1].ToLowerInvariant()
-        $sub = $Matches[2].Substring(5)
+        $sub = $Matches[2].Substring(11)
         if ($sub -match '(^|/)(\.\.?)?(/|$)|[\\:]|^/') { Fail "데이터 경로 오류: data/$sub" }
-        $src = Join-Path $D ('data\' + ($sub -replace '/', '\'))
+        $src = Join-Path $F ('data\' + ($sub -replace '/', '\'))
         $dest = Join-Path $dataDir ($sub -replace '/', '\')
         if ((Test-Path -LiteralPath $dest) -and ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -eq $want)) {
             $skipped++
@@ -86,7 +91,7 @@ if (Test-Path -LiteralPath (Join-Path $D 'data')) {
 }
 
 # 1-2) VC++ 런타임(묶음에 vc_redist 가 있을 때만): SHA256SUMS 대조를 마친 파일만 실행
-$vcRedist = Join-Path $D 'vcredist\vc_redist.x64.exe'
+$vcRedist = Join-Path $F 'vcredist\vc_redist.x64.exe'
 function Test-VcRuntime {
     $sys = Join-Path $env:SystemRoot 'System32'
     foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
@@ -142,7 +147,7 @@ if ($existing) {
     $null = Invoke-Native $target @('tool', 'update-shell')
     if ($LASTEXITCODE -ne 0) { Note "uv tool update-shell 실패: 새 창에서 PATH 에 $bin 추가 필요" }
 }
-$env:Path = "$(Join-Path $D 'uv');$env:Path"
+$env:Path = "$(Join-Path $F 'uv');$env:Path"
 
 # 3) 판 비교
 $bundle = $null
@@ -172,12 +177,14 @@ if (-not $bundle) {
 }
 
 # 4) 묶음에서 받게 하는 환경변수(UV_OFFLINE 단독으로 충분, UV_NO_INDEX 는 쓰지 않음)
-$env:UV_PYTHON_INSTALL_MIRROR = ([uri](Join-Path $D 'python')).AbsoluteUri
-$env:UV_FIND_LINKS = ([uri](Join-Path $D 'wheels')).AbsoluteUri
+$env:UV_PYTHON_INSTALL_MIRROR = ([uri](Join-Path $F 'python')).AbsoluteUri
+$env:UV_FIND_LINKS = ([uri](Join-Path $F 'wheels')).AbsoluteUri
 $env:UV_OFFLINE = '1'
-$overrides = Join-Path $D 'overrides.txt'
+$overrides = Join-Path $F 'overrides.txt'
 if (Test-Path -LiteralPath $overrides) { $env:UV_OVERRIDE = Get-PathOrUri $overrides }
 
 # 5) 기존 설치 스크립트를 파일로 실행(폴더의 wheel 을 씀), 종료 코드는 그대로 넘김
-& powershell -NoProfile -ExecutionPolicy Bypass -File $installScript
+$installArgs = @()
+if ($Force) { $installArgs += '--force' }
+& powershell -NoProfile -ExecutionPolicy Bypass -File $installScript @installArgs
 exit $LASTEXITCODE

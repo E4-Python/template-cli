@@ -31,7 +31,7 @@
       # 배포 저장소 main 전용 첨부(BOM 을 뗀 install-iex.ps1·download-iex.ps1, dist-README.md)도 함께
       prepare_assets: |
         python scripts/fill_install_tags.py --out "$ASSET_DIR" --tag "$RELEASE_TAG"
-        cp scripts/download.py scripts/install-offline.sh scripts/install-offline.ps1 "$ASSET_DIR"/
+        cp scripts/download.py scripts/setup.sh scripts/setup.ps1 "$ASSET_DIR"/
 {%- if has_config %}
         cp src/{{ package_name }}/config.example.yaml "$ASSET_DIR"/
 {%- endif %}
@@ -44,8 +44,8 @@
         assets/download.ps1
         assets/download-iex.ps1
         assets/download.py
-        assets/install-offline.sh
-        assets/install-offline.ps1
+        assets/setup.sh
+        assets/setup.ps1
 {%- if has_config %}
         assets/config.example.yaml
 {%- endif %}
@@ -60,14 +60,14 @@
         download.sh
         download.ps1
         download.py
-        install-offline.sh
-        install-offline.ps1
+        setup.sh
+        setup.ps1
 {%- if has_config %}
         config.example.yaml
 {%- endif %}
       # 배포 저장소 main 에 둘 첨부(staging 에 한 커밋 → smoke 성공 뒤 main 승격). dist_expect 밖 둘은 브랜치 전용(배포 Release 에는 안 올림)
       #  - install-iex.ps1=install.ps1·download-iex.ps1=download.ps1: PS 5.1 irm | iex 는 BOM 문자를 첫 줄 명령으로 읽어 main 에는 BOM 없는 사본
-      #  - download.py·install-offline.* 는 Release 에만 둠(download.sh 가 같은 태그 Release 에서 받음)
+      #  - download.py·setup.* 는 Release 에만 둠(download.sh 가 같은 태그 Release 에서 받음)
       dist_branch_files: install.sh install-iex.ps1=install.ps1 download.sh download-iex.ps1=download.ps1{% if has_config %} config.example.yaml{% endif %} dist-README.md=README.md
       # 배포 저장소 staging 에서 토큰 없이 한 줄 설치(Linux·Windows 러너). 성공해야 main 으로 승격
       #  - DIST_STAGING_URL = raw/<staging 커밋 sha>(사용자 주소 raw/main 과 같은 경로): curl | bash, irm | iex(PS 5.1·pwsh)

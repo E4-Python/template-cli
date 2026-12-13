@@ -439,7 +439,18 @@ def test_fill_keeps_bom_and_replaces_all(ft: ModuleType, tmp_path: Path) -> None
     for name in ft.SCRIPTS:
         data = (tmp_path / name).read_bytes()
         assert b"__APP_TAG__" not in data and b"__TAG_" not in data
-        assert b"v9.9.9" in data
+        if name not in ft.COPY_SCRIPTS:
+            assert b"v9.9.9" in data
+
+
+def test_uninstall_scripts_are_copied_unchanged(ft: ModuleType, tmp_path: Path) -> None:
+    """제거 스크립트는 채울 태그가 없어 원본 그대로 복사하고, ps1 의 iex 사본은 BOM 만 뗌."""
+    assert ft.main(["--out", str(tmp_path), "--tag", "v9.9.9"]) == 0
+    for name in ("uninstall.sh", "uninstall.ps1"):
+        assert (tmp_path / name).read_bytes() == (SCRIPTS / name).read_bytes()
+    iex = (tmp_path / "uninstall-iex.ps1").read_bytes()
+    assert not iex.startswith(b"\xef\xbb\xbf")
+    assert iex == (SCRIPTS / "uninstall.ps1").read_bytes()[3:]
 
 
 def test_fill_writes_iex_copy_without_bom(ft: ModuleType, tmp_path: Path) -> None:

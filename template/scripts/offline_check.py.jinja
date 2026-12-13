@@ -58,7 +58,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TAG_LOCATION_RE = re.compile(r"/releases/tag/(v\d+\.\d+\.\d+)/?$")
 USER_AGENT = f"{APP}-offline-check"
 # 래퍼·다운로더·설치 스크립트: --overlay 로 미러에 덮거나 더하는 파일(install.* 는 판을 채운 사본)
-OVERLAY_SCRIPTS = ("download.py", "install-offline.sh", "install-offline.ps1")
+OVERLAY_SCRIPTS = ("download.py", "setup.sh", "setup.ps1", "uninstall.sh", "uninstall.ps1")
 FILLED_SCRIPTS = ("install.sh", "install.ps1")
 
 
@@ -227,7 +227,7 @@ def verify_report(report: Report, want_extra: bool, want_data: bool = False) -> 
         errors.append(f"격리 폴더의 Python 3.15 설치가 {codes.get('PY_COUNT')!r}개(1개여야 함)")
     if want_data and codes.get("DATA_OK") != "1":
         errors.append(
-            f"묶음 data/ 파일이 user_data_dir 에 같은 해시로 복사되지 않음(DATA_OK={codes.get('DATA_OK')!r})"
+            f"묶음 files/data/ 파일이 user_data_dir 에 같은 해시로 복사되지 않음(DATA_OK={codes.get('DATA_OK')!r})"
         )
     if want_extra and codes.get("RC_EXTRA") != "0":
         errors.append(f"앱 고유 추가 확인 종료 코드 {codes.get('RC_EXTRA')!r}")
@@ -327,21 +327,21 @@ cd /bundle
 if curl -sS -m 8 -o /dev/null https://github.com; then echo "BLOCK_WEB=fail"; else echo "BLOCK_WEB=ok"; fi
 uvbin="$HOME/.local/bin/uv"
 echo "== first install"
-sh install-offline.sh 2>&1; echo "RC_FIRST=$?"
+sh setup.sh 2>&1; echo "RC_FIRST=$?"
 echo "UV_HASH_1=$(sha256sum "$uvbin" | cut -d' ' -f1)"
 "$HOME/.local/bin/$APP" -v 2>&1; echo "RC_VERSION=$?"
 echo "== second install"
-sh install-offline.sh 2>&1; echo "RC_SECOND=$?"
+sh setup.sh 2>&1; echo "RC_SECOND=$?"
 echo "UV_HASH_2=$(sha256sum "$uvbin" | cut -d' ' -f1)"
 echo "== force install"
-sh install-offline.sh --force 2>&1; echo "RC_FORCE=$?"
+sh setup.sh --force 2>&1; echo "RC_FORCE=$?"
 echo "PY_COUNT=$(find "$HOME/.local/share/uv/python" -mindepth 1 -maxdepth 1 -type d -name 'cpython-3.15.*' | wc -l)"
-if [ -d /bundle/data ]; then
+if [ -d /bundle/files/data ]; then
   ok=1
   while read -r want rel; do
     case "$rel" in
-      data/*)
-        got=$(sha256sum "${XDG_DATA_HOME:-$HOME/.local/share}/$APP/${rel#data/}" 2>/dev/null | cut -d' ' -f1)
+      files/data/*)
+        got=$(sha256sum "${XDG_DATA_HOME:-$HOME/.local/share}/$APP/${rel#files/data/}" 2>/dev/null | cut -d' ' -f1)
         [ "$got" = "$want" ] || ok=0 ;;
     esac
   done </bundle/SHA256SUMS
@@ -392,7 +392,7 @@ $App = $env:OC_APP
 $B = $env:OC_BUNDLE
 Set-Location -LiteralPath $B
 function Run-Wrapper([string[]]$WrapperArgs) {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $B 'install-offline.ps1') @WrapperArgs 2>&1 | ForEach-Object { "$_" }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $B 'setup.ps1') @WrapperArgs 2>&1 | ForEach-Object { "$_" }
     $global:wrapperRc = $LASTEXITCODE
 }
 function Hash-Of([string]$Path) {
@@ -406,7 +406,7 @@ foreach ($n in 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_pr
     [Environment]::SetEnvironmentVariable($n, $null, 'Process')
 }
 try { Invoke-WebRequest -Uri 'https://github.com' -UseBasicParsing -TimeoutSec 8 | Out-Null; Write-Output 'BLOCK_WEB=fail' } catch { Write-Output 'BLOCK_WEB=ok' }
-'requests' | & (Join-Path $B 'uv\uv.exe') pip compile - --python-platform x86_64-pc-windows-msvc --python-version 3.15 --only-binary ':all:' --no-config --no-cache -q 2>&1 | Out-Null
+'requests' | & (Join-Path $B 'files\uv\uv.exe') pip compile - --python-platform x86_64-pc-windows-msvc --python-version 3.15 --only-binary ':all:' --no-config --no-cache -q 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Output 'BLOCK_UV=ok' } else { Write-Output 'BLOCK_UV=fail' }
 foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
 $uv = Join-Path $env:USERPROFILE '.local\bin\uv.exe'
@@ -425,10 +425,10 @@ Run-Wrapper @('-Force')
 Write-Output "RC_FORCE=$global:wrapperRc"
 $pyCount = @(Get-ChildItem -LiteralPath $env:UV_PYTHON_INSTALL_DIR -Directory | Where-Object { $_.Name -match '^cpython-3\.15\.\d+-' }).Count
 Write-Output "PY_COUNT=$pyCount"
-if (Test-Path -LiteralPath (Join-Path $B 'data')) {
+if (Test-Path -LiteralPath (Join-Path $B 'files\data')) {
     $dataOk = 1
     foreach ($line in (Get-Content -LiteralPath (Join-Path $B 'SHA256SUMS') -Encoding UTF8)) {
-        if ($line -notmatch '^([0-9A-Fa-f]{64})\s+\*?data/(.+?)\s*$') { continue }
+        if ($line -notmatch '^([0-9A-Fa-f]{64})\s+\*?files/data/(.+?)\s*$') { continue }
         $dest = Join-Path (Join-Path $env:LOCALAPPDATA $App) ($Matches[2] -replace '/', '\')
         if ((Hash-Of $dest) -ne $Matches[1].ToLowerInvariant()) { $dataOk = 0 }
     }

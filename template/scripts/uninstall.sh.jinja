@@ -1,0 +1,175 @@
+{%- set env_prefix = app_name | upper | replace('-', '_') -%}
+#!/usr/bin/env sh
+# {{ app_name }} 제거(Linux): 등록한 서비스·백그라운드 실행을 모두 끝낸 뒤 uv tool 로 설치한 프로그램을 지움
+# - 한 줄 제거: curl -fsSL https://github.com/{{ dist_repo }}/raw/main/uninstall.sh | bash
+#   오프라인 묶음은 풀린 폴더의 uninstall.sh(setup.sh 와 같은 폴더)를 실행
+# - 설치가 깨졌거나 옛 판이어도 동작하도록 {{ app_name }} 명령에 의존하지 않고 파일·프로세스를 직접 본다
+{%- if has_service %}
+# - 서비스: ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/{{ app_name }}-*.service 파일을 직접 훑어 꺼진·실패한 유닛도 찾음.
+#   ExecStart 에 `import sys; from {{ package_name }}.cli import main; sys.exit(main())` 가 정확히 든 것만 이 프로그램의 유닛으로 보고
+#   (이름 앞부분이 같은 다른 프로그램의 유닛은 건드리지 않음) systemctl --user disable --now → 파일 삭제 → daemon-reload → reset-failed
+# - 백그라운드 실행(`{{ app_name }} background start`): 상태 폴더의 background-*.json 의 pid 와 시작 시각이 모두 맞는 프로세스만
+#   정지 표지 → 30초 대기 → 시간 초과 때만 프로세스 그룹 강제 종료(시작 시각이 다르면 재사용된 pid 라 건드리지 않음)
+# - 서비스 조회·해제나 프로세스 정지가 하나라도 실패하면 프로그램을 지우지 않고 종료 코드 1(원인을 고친 뒤 다시 실행)
+{%- endif %}
+# - 설정·로그·데이터·uv·uv 관리형 Python 은 지우지 않고 남긴 폴더를 알림(다른 도구가 함께 쓸 수 있고, 설정 폴더에 데이터가 있을 수 있음)
+# - 다시 실행해도 안전: 이미 지워졌으면 남은 등록만 정리하고 종료 코드 0
+# 사용: sh uninstall.sh   (종료 코드 0 성공, 1 실패, 2 사용법 오류)
+# 본문 전체를 main 함수로 감싸 맨 끝에서 호출(받다 끊긴 스크립트가 반쯤 실행되지 않게)
+set -eu
+
+APP="{{ app_name }}"
+{%- if has_service %}
+PKG="{{ package_name }}"
+# 정지 대기 초(시험용으로 {{ env_prefix }}_STOP_WAIT 로 바꿀 수 있음)
+STOP_WAIT="${{ '{' }}{{ env_prefix }}_STOP_WAIT:-30}"
+{%- endif %}
+
+note() { echo "$*" >&2; }
+fail() { echo "$*" >&2; exit 1; }
+usage() { echo "사용: sh uninstall.sh" >&2; }
+{%- if has_service %}
+
+# 프로세스($1)의 시작 시각(/proc/<pid>/stat 22번째 값). 없거나 끝난(좀비) 프로세스면 빈 값
+proc_start() {
+  [ -r "/proc/$1/stat" ] || return 0
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+  # comm(2번째 값)에 공백·괄호가 있을 수 있어 마지막 ')' 뒤부터 셈(3번째 값부터)
+  rest=${stat##*) }
+  # 3번째 값(상태)이 Z·X 면 끝난 프로세스, 22번째 값은 3번째부터 세어 20번째 필드
+  case "${rest%% *}" in Z | X) return 0 ;; esac
+  printf '%s\n' "$rest" | awk '{print $20}'
+}
+
+# 기록 파일($1, indent=2 JSON)의 정수 값 한 칸($2 = pid·started)
+json_int() {
+  sed -n 's/^ *"'"$2"'": *\([0-9][0-9]*\).*/\1/p' "$1" | head -n 1
+}
+
+# pid($1)가 살아 있고 시작 시각이 기록($2)과 같으면 성공(재사용된 pid 는 실패)
+is_ours() {
+  cur=$(proc_start "$1")
+  [ -n "$cur" ] && [ "$cur" = "$2" ]
+}
+
+# pid($1)·시작 시각($2)이 맞는 프로세스가 $3 초 안에 끝나면 성공
+wait_gone() {
+  n=0
+  while [ "$n" -lt "$3" ]; do
+    is_ours "$1" "$2" || return 0
+    sleep 1
+    n=$((n + 1))
+  done
+  ! is_ours "$1" "$2"
+}
+
+# 서비스 해제 실패 수(함수 안에서 올림)
+failures=0
+bad() { note "$*"; failures=$((failures + 1)); }
+
+# 1) systemd 사용자 서비스: 이 프로그램의 유닛 파일을 모두 해제
+remove_units() {
+  unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  found=0
+  for f in "$unit_dir/$APP"-*.service; do
+    [ -f "$f" ] || continue
+    unit=$(basename -- "$f")
+    # ExecStart 줄에 이 프로그램의 부트스트랩이 정확히 있는 유닛만(`<이름>-x` 같은 다른 프로그램은 건너뜀)
+    grep '^ExecStart=' "$f" | grep -F -q "import sys; from $PKG.cli import main; sys.exit(main())" || continue
+    found=$((found + 1))
+    if ! command -v systemctl >/dev/null 2>&1; then
+      bad "서비스 해제 실패: systemctl 없음, 유닛 파일을 직접 지우거나 systemd 가 있는 환경에서 다시 실행($f)"
+      continue
+    fi
+    if ! systemctl --user disable --now "$unit" >&2; then
+      bad "서비스 해제 실패: $unit (사용자 세션에서 실행했는지, XDG_RUNTIME_DIR 가 있는지 확인. ssh 면 로그인 세션에서 다시 실행)"
+      continue
+    fi
+    rm -f -- "$f" || { bad "유닛 파일 삭제 실패: $f"; continue; }
+    systemctl --user daemon-reload || bad "daemon-reload 실패: $unit"
+    # 실패 상태 기록 정리(이미 없으면 오류가 나도 무시)
+    systemctl --user reset-failed "$unit" >/dev/null 2>&1 || true
+    note "서비스 등록 해제: $unit"
+  done
+  [ "$found" -gt 0 ] || note "등록된 서비스 없음"
+}
+
+# 2) 백그라운드 실행: 기록의 pid 와 시작 시각이 모두 맞는 프로세스만 정지
+stop_background() {
+  state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/$APP"
+  for rec in "$state_dir"/background-*.json; do
+    [ -f "$rec" ] || continue
+    case "$rec" in *.run.json) continue ;; esac
+    inst=$(basename -- "$rec" .json)
+    pid=$(json_int "$rec" pid)
+    started=$(json_int "$rec" started)
+    if [ -z "$pid" ] || [ -z "$started" ] || ! is_ours "$pid" "$started"; then
+      # 끝났거나 pid 가 재사용됨(시작 시각이 다름): 프로세스는 건드리지 않고 남은 기록만 지움
+      rm -f -- "$rec" "$state_dir/$inst.run.json" "$state_dir/$inst.stop"
+      note "백그라운드 기록 정리(실행 중 아님): $inst"
+      continue
+    fi
+    note "백그라운드 실행 정지: $inst (pid $pid)"
+    : >"$state_dir/$inst.stop"
+    if ! wait_gone "$pid" "$started" "$STOP_WAIT"; then
+      note "백그라운드 정지 시간 초과: $inst 강제 종료"
+      # start_new_session 으로 띄웠으므로 pid 가 곧 프로세스 그룹 id
+      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+      wait_gone "$pid" "$started" 5 || { kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; }
+      wait_gone "$pid" "$started" 5 || true
+    fi
+    if is_ours "$pid" "$started"; then
+      rm -f -- "$state_dir/$inst.stop"
+      bad "백그라운드 정지 실패: $inst (pid $pid 가 계속 실행 중)"
+      continue
+    fi
+    rm -f -- "$rec" "$state_dir/$inst.run.json" "$state_dir/$inst.stop"
+    note "백그라운드 실행 정지: $inst"
+  done
+}
+{%- endif %}
+
+# uv 위치(PATH → ~/.local/bin → 오프라인 묶음의 files/uv/uv). 없으면 빈 값
+find_uv() {
+  if command -v uv >/dev/null 2>&1; then command -v uv; return 0; fi
+  if [ -x "$HOME/.local/bin/uv" ]; then printf '%s\n' "$HOME/.local/bin/uv"; return 0; fi
+  # 묶음 폴더의 uninstall.sh 를 파일로 실행했을 때만(curl | bash 는 $0 이 셸 이름)
+  [ -f "$0" ] || return 0
+  here=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || return 0
+  if [ -f "$here/files/uv/uv" ]; then printf '%s\n' "$here/files/uv/uv"; fi
+}
+
+main() {
+  [ "$#" -eq 0 ] || { usage; exit 2; }
+{%- if has_service %}
+  remove_units
+  stop_background
+  if [ "$failures" -gt 0 ]; then
+    fail "제거 중단: 위 $failures 건을 해결한 뒤 uninstall.sh 를 다시 실행(프로그램은 지우지 않음)"
+  fi
+{%- endif %}
+
+  uv=$(find_uv)
+  if [ -z "$uv" ]; then
+    note "프로그램: uv 없음, 이미 지워진 것으로 봄"
+  else
+    tool_dir=$("$uv" tool dir) || fail "uv tool dir 실패: $uv"
+    if [ -d "$tool_dir/$APP" ]; then
+      bin_dir=$("$uv" tool dir --bin) || fail "uv tool dir --bin 실패: $uv"
+      version=$("$bin_dir/$APP" -v 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+      "$uv" tool uninstall "$APP" >&2 || fail "프로그램 삭제 실패: $uv tool uninstall $APP"
+      note "프로그램 삭제: $APP ${version:-(판 확인 못 함)}"
+    else
+      note "프로그램: 이미 삭제됨"
+    fi
+  fi
+
+  kept=""
+  for d in "${XDG_CONFIG_HOME:-$HOME/.config}/$APP(설정)" "${XDG_STATE_HOME:-$HOME/.local/state}/$APP(로그·상태)" "${XDG_DATA_HOME:-$HOME/.local/share}/$APP(데이터)"; do
+    if [ -d "${d%(*}" ]; then kept="${kept:+$kept, }$d"; fi
+  done
+  note "제거 완료.${kept:+ 남긴 폴더: $kept}"
+  note "설정·데이터는 필요하면 직접 지움. uv·Python 은 지우지 않음"
+}
+
+main "$@"

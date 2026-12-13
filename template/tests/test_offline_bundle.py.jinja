@@ -40,7 +40,10 @@ FAKE = "https://fake.test"
 PBS_HOST = "https://releases.astral.sh/github/python-build-standalone/releases/download"
 RELEASE = "20261201"
 LINUX_TAGS = "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64"
+ARM_TAGS = "manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64"
+PLATFORMS = ("linux-x86_64", "linux-arm64", "windows")
 THIRD_LINUX = "yamlx-6.0.4-cp315-cp315-manylinux_2_28_x86_64.whl"
+THIRD_ARM = "yamlx-6.0.4-cp315-cp315-manylinux_2_28_aarch64.whl"
 THIRD_WINDOWS = "yamlx-6.0.4-cp315-cp315-win_amd64.whl"
 TORCH_URL = "https://download-r2.pytorch.org/whl/cpu/torchx-2.15.0%2Bcpu-cp315-cp315-win_amd64.whl"
 
@@ -75,6 +78,8 @@ def _sha(data: bytes) -> str:
 def _wheel_name(wheel: str, osname: str) -> str:
     if osname == "windows":
         return f"{wheel}-1.0.0-cp315-cp315-win_amd64.whl"
+    if osname == "linux-arm64":
+        return f"{wheel}-1.0.0-cp315-cp315-{ARM_TAGS}.whl"
     return f"{wheel}-1.0.0-cp315-cp315-{LINUX_TAGS}.whl"
 
 
@@ -139,17 +144,19 @@ def world(dl: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Wo
     app_files: dict[str, bytes] = {
         "install.sh": w.install_sh.encode(),
         "install.ps1": b"\xef\xbb\xbf# install\n",
-        "install-offline.sh": b"#!/bin/sh\necho offline\n",
-        "install-offline.ps1": b"\xef\xbb\xbf# offline\n",
+        "setup.sh": b"#!/bin/sh\necho setup\n",
+        "setup.ps1": b"\xef\xbb\xbf# setup\n",
+        "uninstall.sh": b"#!/bin/sh\necho uninstall\n",
+        "uninstall.ps1": b"\xef\xbb\xbf# uninstall\n",
     }
-    for osname in ("linux", "windows"):
+    for osname in PLATFORMS:
         app_files[_wheel_name(APP_WHEEL, osname)] = f"app-{osname}".encode()
     w.sums_app = app_files
     for name, data in app_files.items():
         w.put(f"{FAKE}/app/{TAG}/{name}", data)
     w.put(f"{FAKE}/app/{TAG}/SHA256SUMS", _sums(app_files))
     for wheel, _repo, tag in DEPS:
-        dep_files = {_wheel_name(wheel, o): f"{wheel}-{o}".encode() for o in ("linux", "windows")}
+        dep_files = {_wheel_name(wheel, o): f"{wheel}-{o}".encode() for o in PLATFORMS}
         for name, data in dep_files.items():
             w.put(f"{FAKE}/{wheel}/{tag}/{name}", data)
         w.put(f"{FAKE}/{wheel}/{tag}/SHA256SUMS", _sums(dep_files))
@@ -160,6 +167,10 @@ def world(dl: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Wo
             "uv-x86_64-unknown-linux-gnu.tar.gz",
             _tar_gz("uv-x86_64-unknown-linux-gnu/uv", b"UV-LINUX"),
         ),
+        (
+            "uv-aarch64-unknown-linux-gnu.tar.gz",
+            _tar_gz("uv-aarch64-unknown-linux-gnu/uv", b"UV-ARM"),
+        ),
         ("uv-x86_64-pc-windows-msvc.zip", _zip_bytes("uv.exe", b"UV-WIN")),
     ):
         url = f"{dl.UV_RELEASE_URL}/0.13.13/{asset}"
@@ -169,7 +180,8 @@ def world(dl: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Wo
     # Python(%2B 이름으로 받고 SHA256SUMS 에는 + 이름)
     pbs_files: dict[str, bytes] = {}
     for osname, triple, libc in (
-        ("linux", "x86_64-unknown-linux-gnu", "gnu"),
+        ("linux-x86_64", "x86_64-unknown-linux-gnu", "gnu"),
+        ("linux-arm64", "aarch64-unknown-linux-gnu", "gnu"),
         ("windows", "x86_64-pc-windows-msvc", "none"),
     ):
         name = f"cpython-3.15.2+{RELEASE}-{triple}-install_only_stripped.tar.gz"
@@ -182,8 +194,8 @@ def world(dl: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Wo
                 "version": "3.15.2",
                 "implementation": "cpython",
                 "variant": "default",
-                "arch": "x86_64",
-                "os": osname,
+                "arch": triple.split("-")[0],
+                "os": "windows" if osname == "windows" else "linux",
                 "libc": libc,
                 "url": url,
             }
@@ -193,8 +205,9 @@ def world(dl: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Wo
     # 제3자 wheel
     py_linux = ("https://files.pythonhosted.org/packages/aa/bb/" + THIRD_LINUX, b"yaml-linux")
     py_win = ("https://files.pythonhosted.org/packages/aa/bb/" + THIRD_WINDOWS, b"yaml-win")
+    py_arm = ("https://files.pythonhosted.org/packages/aa/bb/" + THIRD_ARM, b"yaml-arm")
     torch = (TORCH_URL, b"torch-win")
-    w.third = {"linux": [py_linux], "windows": [py_win, torch]}
+    w.third = {"linux-x86_64": [py_linux], "linux-arm64": [py_arm], "windows": [py_win, torch]}
     for pairs in w.third.values():
         for url, blob in pairs:
             w.put(url, blob)
@@ -203,13 +216,11 @@ def world(dl: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Wo
         uv: Path, target: Any, requirements: Path, overrides: Path | None, workdir: Path
     ):
         lines = requirements.read_text(encoding="utf-8").splitlines()
-        w.compile_calls.append(
-            {"os": target.os_name, "requirements": lines, "overrides": overrides}
-        )
+        w.compile_calls.append({"os": target.key, "requirements": lines, "overrides": overrides})
         packages: list[dict[str, Any]] = [
             {"name": Path(line).name.split("-")[0], "archive": {"path": line}} for line in lines
         ]
-        for url, blob in w.third[target.os_name]:
+        for url, blob in w.third[target.key]:
             wheels = [{"url": url, "hashes": {"sha256": _sha(blob)}}]
             packages.append({"name": "third", "wheels": wheels})
         return {"packages": packages}
@@ -277,7 +288,13 @@ def test_invalid_offline_os_env_is_usage_error(
 
 @pytest.mark.parametrize(
     ("os_arg", "expected"),
-    [("linux", ["linux"]), ("windows", ["windows"]), ("all", ["linux", "windows"])],
+    [
+        ("linux", ["linux-x86_64"]),
+        ("linux-x86_64", ["linux-x86_64"]),
+        ("linux-arm64", ["linux-arm64"]),
+        ("windows", ["windows"]),
+        ("all", ["linux-x86_64", "linux-arm64", "windows"]),
+    ],
 )
 def test_os_choice_decides_zip_count_and_names(
     dl: ModuleType, world: World, tmp_path: Path, os_arg: str, expected: list[str]
@@ -302,37 +319,44 @@ def test_offline_os_env_selects_os(
 def test_default_os_is_all(dl: ModuleType, world: World, tmp_path: Path) -> None:
     rc, result = _run(dl, tmp_path)
     assert rc == 0
-    assert len(result["zips"]) == 2
+    assert [z["os"] for z in result["zips"]] == list(PLATFORMS)
 
 
 def test_linux_zip_layout_permissions_and_sums(
     dl: ModuleType, world: World, tmp_path: Path
 ) -> None:
-    rc, result = _run(dl, tmp_path, "--os", "linux")
+    """맨 위에는 setup·uninstall·SHA256SUMS 만, 나머지는 files/ 아래."""
+    rc, result = _run(dl, tmp_path, "--os", "linux-x86_64")
     assert rc == 0
     zip_path = Path(result["zips"][0]["zip"])
     root = zip_path.stem
+    assert root.endswith("-linux-x86_64")
     names = _zip_names(zip_path)
-    app = _wheel_name(APP_WHEEL, "linux")
+    app = _wheel_name(APP_WHEEL, "linux-x86_64")
+    py_name = f"cpython-3.15.2+{RELEASE}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
     expected = {
-        f"{root}/install.sh",
-        f"{root}/install-offline.sh",
-        f"{root}/{app}",
-        f"{root}/uv/uv",
-        f"{root}/python/{RELEASE}/cpython-3.15.2+{RELEASE}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
-        f"{root}/wheels/{THIRD_LINUX}",
+        f"{root}/setup.sh",
+        f"{root}/uninstall.sh",
         f"{root}/SHA256SUMS",
+        f"{root}/files/install.sh",
+        f"{root}/files/{app}",
+        f"{root}/files/uv/uv",
+        f"{root}/files/python/{RELEASE}/{py_name}",
+        f"{root}/files/wheels/{THIRD_LINUX}",
     }
     for wheel, _repo, _tag in DEPS:
-        expected.add(f"{root}/{_wheel_name(wheel, 'linux')}")
+        expected.add(f"{root}/files/{_wheel_name(wheel, 'linux-x86_64')}")
     assert names == expected
-    assert f"{root}/install.ps1" not in names
+    top = {n.removeprefix(f"{root}/") for n in names if n.count("/") == 1}
+    assert top == {"setup.sh", "uninstall.sh", "SHA256SUMS"}
+    assert f"{root}/files/install.ps1" not in names
     with zipfile.ZipFile(zip_path) as zf:
         modes = {i.filename: (i.external_attr >> 16) & 0o777 for i in zf.infolist()}
-        assert modes[f"{root}/uv/uv"] == 0o755
-        assert modes[f"{root}/install.sh"] == 0o755
-        assert modes[f"{root}/install-offline.sh"] == 0o755
-        assert modes[f"{root}/{app}"] == 0o644
+        assert modes[f"{root}/files/uv/uv"] == 0o755
+        assert modes[f"{root}/files/install.sh"] == 0o755
+        assert modes[f"{root}/setup.sh"] == 0o755
+        assert modes[f"{root}/uninstall.sh"] == 0o755
+        assert modes[f"{root}/files/{app}"] == 0o644
         # 묶음 안 SHA256SUMS 가 풀린 파일 내용과 맞음
         listed = dict(
             line.split("  ", 1)[::-1]
@@ -341,9 +365,28 @@ def test_linux_zip_layout_permissions_and_sums(
         assert set(listed) == {n.removeprefix(f"{root}/") for n in names} - {"SHA256SUMS"}
         for rel, digest in listed.items():
             assert _sha(zf.read(f"{root}/{rel}")) == digest
-        assert zf.read(f"{root}/uv/uv") == b"UV-LINUX"
+        assert zf.read(f"{root}/files/uv/uv") == b"UV-LINUX"
     side = Path(f"{zip_path}.sha256")
     assert side.read_text(encoding="utf-8") == f"{_sha(zip_path.read_bytes())}  {zip_path.name}\n"
+
+
+def test_arm64_zip_has_aarch64_uv_python_and_wheels(
+    dl: ModuleType, world: World, tmp_path: Path
+) -> None:
+    rc, result = _run(dl, tmp_path, "--os", "linux-arm64")
+    assert rc == 0
+    zip_path = Path(result["zips"][0]["zip"])
+    root = zip_path.stem
+    names = _zip_names(zip_path)
+    py_name = f"cpython-3.15.2+{RELEASE}-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz"
+    assert f"{root}/files/python/{RELEASE}/{py_name}" in names
+    assert f"{root}/files/wheels/{THIRD_ARM}" in names
+    assert f"{root}/files/{_wheel_name(APP_WHEEL, 'linux-arm64')}" in names
+    assert f"{root}/setup.sh" in names and f"{root}/uninstall.sh" in names
+    assert not [n for n in names if "x86_64" in n.rsplit("/", 1)[1]]
+    with zipfile.ZipFile(zip_path) as zf:
+        assert zf.read(f"{root}/files/uv/uv") == b"UV-ARM"
+        assert (zf.getinfo(f"{root}/setup.sh").external_attr >> 16) & 0o777 == 0o755
 
 
 def test_windows_zip_has_ps1_files_and_decoded_torch_name(
@@ -354,20 +397,20 @@ def test_windows_zip_has_ps1_files_and_decoded_torch_name(
     zip_path = Path(result["zips"][0]["zip"])
     root = zip_path.stem
     names = _zip_names(zip_path)
-    assert f"{root}/install.ps1" in names and f"{root}/install-offline.ps1" in names
-    assert f"{root}/uv/uv.exe" in names
-    assert f"{root}/install.sh" not in names
+    assert f"{root}/files/install.ps1" in names
+    assert f"{root}/setup.ps1" in names and f"{root}/uninstall.ps1" in names
+    assert f"{root}/files/uv/uv.exe" in names
+    assert f"{root}/files/install.sh" not in names and f"{root}/setup.sh" not in names
     # 제3자 wheel 이름은 URL 디코딩(%2B → +)
-    assert f"{root}/wheels/torchx-2.15.0+cpu-cp315-cp315-win_amd64.whl" in names
-    assert (
-        f"{root}/python/{RELEASE}/cpython-3.15.2+{RELEASE}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
-        in names
-    )
+    assert f"{root}/files/wheels/torchx-2.15.0+cpu-cp315-cp315-win_amd64.whl" in names
+    py_name = f"cpython-3.15.2+{RELEASE}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+    assert f"{root}/files/python/{RELEASE}/{py_name}" in names
     with zipfile.ZipFile(zip_path) as zf:
-        assert zf.read(f"{root}/install-offline.ps1").startswith(b"\xef\xbb\xbf")
+        assert zf.read(f"{root}/setup.ps1").startswith(b"\xef\xbb\xbf")
+        assert zf.read(f"{root}/uninstall.ps1").startswith(b"\xef\xbb\xbf")
 
 
-VC_PATH = "vcredist/vc_redist.x64.exe"
+VC_PATH = "files/vcredist/vc_redist.x64.exe"
 
 
 def _enable_vc(dl: ModuleType, world: World, monkeypatch: pytest.MonkeyPatch) -> bytes:
@@ -454,19 +497,35 @@ def test_extra_file_goes_under_data_in_every_zip_and_sums(
         zip_path = Path(item["zip"])
         root = zip_path.stem
         with zipfile.ZipFile(zip_path) as zf:
-            assert zf.read(f"{root}/data/models/model.bin") == blob
-            assert "  data/models/model.bin" in zf.read(f"{root}/SHA256SUMS").decode()
+            assert zf.read(f"{root}/files/data/models/model.bin") == blob
+            assert "  files/data/models/model.bin" in zf.read(f"{root}/SHA256SUMS").decode()
 
 
+@pytest.mark.parametrize(
+    ("extra_os", "wanted"),
+    [
+        ("windows", {"windows"}),
+        ("linux", {"linux-x86_64", "linux-arm64"}),
+        ("linux-x86_64", {"linux-x86_64"}),
+        ("linux-arm64", {"linux-arm64"}),
+        ("all", {"linux-x86_64", "linux-arm64", "windows"}),
+    ],
+)
 def test_extra_file_os_filter(
-    dl: ModuleType, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dl: ModuleType,
+    world: World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_os: str,
+    wanted: set[str],
 ) -> None:
-    _enable_extra(dl, world, monkeypatch, "windows")
+    """EXTRA_FILES.os: linux 는 두 Linux CPU 모두, linux-x86_64·linux-arm64·windows 는 그 하나만."""
+    _enable_extra(dl, world, monkeypatch, extra_os)
     rc, result = _run(dl, tmp_path)
     assert rc == 0
     for item in result["zips"]:
-        has = "data/models/model.bin" in {n.split("/", 1)[1] for n in _zip_names(Path(item["zip"]))}
-        assert has == (item["os"] == "windows")
+        rels = {n.split("/", 1)[1] for n in _zip_names(Path(item["zip"]))}
+        assert ("files/data/models/model.bin" in rels) == (item["os"] in wanted), item["os"]
 
 
 def test_no_data_dir_without_extra_files(dl: ModuleType, world: World, tmp_path: Path) -> None:
@@ -508,9 +567,11 @@ def test_extra_file_duplicate_path_and_bad_fields_rejected(
     monkeypatch.setattr(dl, "EXTRA_FILES", [dl.ExtraFile(EXTRA_URL, "ABC", "m/a.bin", "all")])
     rc, result = _run(dl, tmp_path)
     assert rc == 1 and "sha256 오류" in result["error"]
-    monkeypatch.setattr(dl, "EXTRA_FILES", [dl.ExtraFile(EXTRA_URL, _sha(b"x"), "m/a", "mac")])
-    rc, result = _run(dl, tmp_path)
-    assert rc == 1 and "os 오류" in result["error"]
+    for bad_os in ("mac", "linux-x64", "arm64"):
+        bad = dl.ExtraFile(EXTRA_URL, _sha(b"x"), "m/a", bad_os)
+        monkeypatch.setattr(dl, "EXTRA_FILES", [bad])
+        rc, result = _run(dl, tmp_path)
+        assert rc == 1 and "os 오류" in result["error"], bad_os
 
 
 def test_check_mode_probes_extra_url(
@@ -536,7 +597,7 @@ def test_compile_gets_dist_wheel_paths_and_overrides(
     assert call["overrides"] is not None
     zip_path = Path(result["zips"][0]["zip"])
     with zipfile.ZipFile(zip_path) as zf:
-        text = zf.read(f"{zip_path.stem}/overrides.txt").decode()
+        text = zf.read(f"{zip_path.stem}/files/overrides.txt").decode()
     assert text == "opencv-python ; sys_platform == 'never'\n"
 
 
@@ -554,14 +615,14 @@ def test_no_overrides_file_by_default(dl: ModuleType, world: World, tmp_path: Pa
 def test_sha_mismatch_fails_and_removes_part_and_cache(
     dl: ModuleType, world: World, tmp_path: Path
 ) -> None:
-    bad_url = f"{FAKE}/app/{TAG}/{_wheel_name(APP_WHEEL, 'linux')}"
+    bad_url = f"{FAKE}/app/{TAG}/{_wheel_name(APP_WHEEL, 'linux-x86_64')}"
     world.put(bad_url, b"tampered")
     rc, result = _run(dl, tmp_path, "--os", "linux")
     assert rc == 1 and result["ok"] is False
     assert "sha256 불일치" in result["error"]
     cache = tmp_path / "cache"
     assert not list(cache.rglob("*.part"))
-    assert not list(cache.rglob(_wheel_name(APP_WHEEL, "linux")))
+    assert not list(cache.rglob(_wheel_name(APP_WHEEL, "linux-x86_64")))
     assert not list((tmp_path / "out").glob("*.zip*"))
 
 
@@ -597,7 +658,7 @@ def test_wheels_dir_rejects_dist_or_app_names(
     bad = DEPS[0][0] if which == "dep" else APP_WHEEL
     url = f"https://files.pythonhosted.org/packages/xx/{bad}-9.9.9-cp315-cp315-win_amd64.whl"
     world.put(url, b"imposter")
-    world.third["linux"].append((url, b"imposter"))
+    world.third["linux-x86_64"].append((url, b"imposter"))
     rc, result = _run(dl, tmp_path, "--os", "linux")
     assert rc == 1
     assert "동명 패키지" in result["error"]
@@ -667,6 +728,15 @@ def test_pick_wheel_charset_normalizer_windows(dl: ModuleType) -> None:
     cp = f"{CN}-cp315-cp315-win_amd64.whl"
     names = [f"{CN}-py3-none-any.whl", f"{CN}-cp37-abi3-win_amd64.whl", cp]
     assert _picked(dl, "windows", *names) == cp
+
+
+def test_pick_wheel_linux_arm64_takes_only_aarch64(dl: ModuleType) -> None:
+    arm = "opencv-4.12.0-cp37-abi3-manylinux_2_28_aarch64.whl"
+    x86 = "opencv-4.12.0-cp37-abi3-manylinux_2_28_x86_64.whl"
+    assert _picked(dl, "linux-arm64", x86, arm) == arm
+    assert _picked(dl, "linux-x86_64", x86, arm) == x86
+    with pytest.raises(dl.BundleError, match="맞는 것이 없음"):
+        _picked(dl, "linux-arm64", x86, "a-1-cp315-cp315-win_amd64.whl")
 
 
 def test_pick_wheel_rejects_newer_glibc_and_foreign_platform(dl: ModuleType) -> None:
@@ -784,11 +854,13 @@ def test_check_mode_env_flag(
     assert rc == 0 and result["check"] is True
 
 
-@pytest.mark.parametrize("missing", ["install-offline.sh", "install.ps1", "wheel"])
+@pytest.mark.parametrize(
+    "missing", ["setup.sh", "setup.ps1", "uninstall.sh", "uninstall.ps1", "install.ps1", "wheel"]
+)
 def test_check_mode_catches_missing_release_file(
     dl: ModuleType, world: World, tmp_path: Path, missing: str
 ) -> None:
-    name = _wheel_name(APP_WHEEL, "linux") if missing == "wheel" else missing
+    name = _wheel_name(APP_WHEEL, "linux-x86_64") if missing == "wheel" else missing
     kept = {n: d for n, d in world.sums_app.items() if n != name}
     world.put(f"{FAKE}/app/{TAG}/SHA256SUMS", _sums(kept))
     rc, result = _run(dl, tmp_path, "--check")
@@ -825,13 +897,14 @@ def test_pick_python_takes_highest_stable_patch(dl: ModuleType) -> None:
         _py("3.14.9"),
         _py("3.15.5", "windows"),
     ]
-    assert dl.pick_python(entries, dl.TARGETS["linux"])["version"] == "3.15.2"
+    assert dl.pick_python(entries, dl.TARGETS["linux-x86_64"])["version"] == "3.15.2"
+    assert dl.pick_python(entries, dl.TARGETS["linux-arm64"])["version"] == "3.15.8"
     assert dl.pick_python(entries, dl.TARGETS["windows"])["version"] == "3.15.5"
 
 
 def test_pick_python_without_stable_315_suggests_uv_update(dl: ModuleType) -> None:
     with pytest.raises(dl.BundleError, match="uv self update"):
-        dl.pick_python([_py("3.15.0b2")], dl.TARGETS["linux"])
+        dl.pick_python([_py("3.15.0b2")], dl.TARGETS["linux-x86_64"])
 
 
 def test_python_source_decodes_plus_and_uses_release_folder(dl: ModuleType, world: World) -> None:
@@ -841,9 +914,9 @@ def test_python_source_decodes_plus_and_uses_release_folder(dl: ModuleType, worl
         src.name
         == f"cpython-3.15.2+{RELEASE}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
     )
-    assert src.folder == f"python/{RELEASE}"
+    assert src.folder == f"files/python/{RELEASE}"
     assert "%2B" in src.url  # 받는 주소는 원본 그대로
-    assert src.sha256 == _sha(b"py-linux")
+    assert src.sha256 == _sha(b"py-linux-x86_64")
 
 
 # ---------------------------------------------------------------- 단일 파일 동작 동일성
@@ -878,7 +951,8 @@ def test_pick_sum_matches_fetch_dist_wheels(dl: ModuleType) -> None:
 
 def test_platform_patterns_match_dist_deps(dl: ModuleType) -> None:
     dd = _load("dist_deps")
-    assert dl.PLATFORM_SUFFIXES == dd.PLATFORM_SUFFIXES
+    assert dl.PLATFORM_SUFFIXES["linux-x86_64"] == dd.PLATFORM_SUFFIXES["linux"]
+    assert dl.PLATFORM_SUFFIXES["windows"] == dd.PLATFORM_SUFFIXES["windows"]
 
 
 # ---------------------------------------------------------------- fill_install_tags
@@ -907,7 +981,8 @@ def test_download_scripts_need_only_app_placeholder(tmp_path: Path) -> None:
 
 def test_download_ps1_starts_with_bom() -> None:
     assert (SCRIPTS / "download.ps1").read_bytes().startswith(b"\xef\xbb\xbf")
-    assert (SCRIPTS / "install-offline.ps1").read_bytes().startswith(b"\xef\xbb\xbf")
+    for name in ("setup.ps1", "uninstall.ps1"):
+        assert (SCRIPTS / name).read_bytes().startswith(b"\xef\xbb\xbf"), name
 
 
 def test_extra_file_class_precedes_app_specific_section() -> None:

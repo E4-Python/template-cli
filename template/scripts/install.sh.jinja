@@ -9,15 +9,21 @@
 # - 이 스크립트를 파일(install.sh)로 실행했고 같은 폴더에 {{ app_name | replace('-', '_') }} wheel 과 목록의 의존 wheel 이 모두 있으면 받지 않고 그것을 씀
 #   (오프라인 설치. 폴더에 두 OS wheel 이 섞여 있어도 현재 OS 용을 고름). `curl | bash`·`sh -s`·`bash -c` 실행은 늘 받음
 # - 의존 wheel({{ dist_deps | map(attribute='name') | join('·') }})은 PyPI 에서 받지 않는(동명 패키지 위험) 패키지라 반드시 로컬 wheel 경로로 설치
-# - 다시 실행하면 --reinstall 로 갱신. 돌던 서비스(systemd 사용자 유닛)는 멈췄다가 다시 시작,
-#   백그라운드 실행은 정지(다시 시작은 사용자)
+# - 다시 실행하면 업데이트: 우리 패키지({{ app_name | replace('-', '_') }}·의존 dist wheel)만 --reinstall-package 로 다시 설치하고
+#   제3자 패키지(torch 등)는 그대로 둠. 요구에 따라 제3자 판이 바뀌거나 Python 패치판이 바뀌면 uv 가 알아서 바꿈(실측).
+#   --force(또는 환경변수 {{ env_prefix }}_FORCE=1, `curl | bash -s -- --force`)는 --reinstall 로 모두 다시 설치
+# - 돌던 서비스(systemd 사용자 유닛)는 멈췄다가 다시 시작, 백그라운드 실행은 정지(다시 시작은 사용자)
+{%- if has_config %}
+# - 첫 설치(설치 전에 {{ app_name }} 실행 파일과 사용자 설정 config.yaml 이 모두 없고 {{ env_prefix }}_CONFIG·CONFIG_FILE 도 없을 때)만
+#   설치 끝에 `{{ app_name }} init` 으로 설정 파일을 만듦. 업데이트는 설정을 건드리지 않음
+{%- endif %}
 # 한 줄 설치(배포 저장소 main 의 이 파일): curl -fsSL https://github.com/{{ dist_repo }}/raw/main/install.sh | bash
 #   판 고정: curl -fsSL https://github.com/{{ dist_repo }}/releases/download/<태그>/install.sh | bash
 # 자동으로 받거나 바꾸는 것(실행 직전 stderr 에 한 줄씩 알림):
 # - uv 가 없으면 공식 설치 스크립트(https://astral.sh/uv/install.sh) 실행
 # - uv 가 정식 Python 3.15 를 모르면 uv 갱신(uv self update → pip install -U uv 순)
 # - uv 관리형 정식 Python 3.15 다운로드(프리릴리스가 있어도 정식판을 받아 씀: wheel 이 정식판 기준)
-# 사용: sh install.sh   (종료 코드 0 성공, 1 실패)
+# 사용: sh install.sh [--force]   (종료 코드 0 성공, 1 실패, 2 사용법 오류)
 # 본문 전체를 main 함수로 감싸 맨 끝에서 호출(받다 끊긴 스크립트가 반쯤 실행되지 않게)
 set -eu
 
@@ -29,6 +35,7 @@ APP_GLOB='{{ app_name | replace('-', '_') }}-*-cp315-cp315-*manylinux*x86_64*.wh
 DIST_DEPS="{% for d in dist_deps %}{{ d.name | replace('-', '_') }} {{ d.repo }}-dist __TAG_{{ d.name }}__{{ "\n" if not loop.last }}{% endfor %}"
 
 note() { echo "$*" >&2; }
+usage() { echo "사용: sh install.sh [--force]  (--force 또는 {{ env_prefix }}_FORCE=1: 모든 패키지 다시 설치)" >&2; }
 # 설치 전에 멈춘 서비스 목록(실패해도 다시 시작)
 stopped_units=""
 restart_units() {
@@ -131,6 +138,15 @@ download_wheel() {
 
 main() {
   trap cleanup EXIT
+  force=0
+  case "${{ '{' }}{{ env_prefix }}_FORCE:-}" in 1 | true | yes) force=1 ;; esac
+  for arg in "$@"; do
+    case "$arg" in
+      --force) force=1 ;;
+      -h | --help) usage; exit 0 ;;
+      *) usage; exit 2 ;;
+    esac
+  done
   case "$APP_TAG$DIST_DEPS" in
     *__*) fail "판 정보 없음(자리표시 미치환): 배포 저장소의 install.sh 사용(curl -fsSL https://github.com/{{ dist_repo }}/raw/main/install.sh | bash)" ;;
   esac
@@ -187,6 +203,19 @@ EOF
 $dep_wheels
 EOF
   note "설치 대상: $names"
+  # 다시 설치할 우리 패키지(앱·의존 dist wheel). 제3자 패키지는 포함하지 않음. --force 면 전부(--reinstall)
+  if [ "$force" -eq 1 ]; then
+    note "전체 다시 설치(--force)"
+    set -- --reinstall "$@"
+  else
+    while read -r wheel _repo _tag <&3; do
+      [ -n "$wheel" ] || continue
+      set -- --reinstall-package "$wheel" "$@"
+    done 3<<EOF
+$DIST_DEPS
+EOF
+    set -- --reinstall-package {{ app_name | replace('-', '_') }} "$@"
+  fi
 
   # 1) uv 없음 → 공식 설치 스크립트, 이번 실행의 PATH 에 설치 폴더 추가
   if ! command -v uv >/dev/null 2>&1; then
@@ -261,6 +290,14 @@ EOF
     done
   fi
   old_exe="$("$uv" tool dir --bin)/{{ app_name }}"
+{%- if has_config %}
+  # 첫 설치 판정은 uv tool install 전에(설치하면 실행 파일이 생겨 판정할 수 없음)
+  first_install=0
+  if [ ! -e "$old_exe" ] && [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/{{ app_name }}/config.yaml" ] &&
+    [ -z "${{ '{' }}{{ env_prefix }}_CONFIG:-}" ] && [ -z "${CONFIG_FILE:-}" ]; then
+    first_install=1
+  fi
+{%- endif %}
   state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/{{ app_name }}"
   if [ -x "$old_exe" ] && ls "$state_dir"/background-*.json >/dev/null 2>&1; then
     note "백그라운드 실행 정지(설치 뒤 {{ app_name }} background start 로 다시 시작)"
@@ -271,7 +308,7 @@ EOF
   note "Python $stable 다운로드·설치(uv 관리형, 이미 있으면 건너뜀)"
   "$uv" python install "$stable" || fail "Python $stable 설치 실패"
   # --- 앱 고유: 설치 명령(추가 색인·overrides·--torch-backend 등이 필요하면 여기서) ---
-  "$uv" tool install --reinstall --managed-python --python "$stable" "$app" "$@" ||
+  "$uv" tool install --managed-python --python "$stable" "$app" "$@" ||
     fail "uv tool install 실패"
   # --- 앱 고유 끝 ---
 
@@ -314,6 +351,14 @@ EOF
   note "설치 확인: Python $level, {{ run_line }} --dry-run 성공"
   # --- 앱 고유 끝 ---
   restart_units
+{%- if has_config %}
+
+  # 6) 첫 설치만 설정 파일 생성(실패해도 설치는 성공: 나중에 {{ app_name }} init 으로 만들 수 있음)
+  if [ "$first_install" -eq 1 ]; then
+    note "첫 설치: 설정 파일 생성({{ app_name }} init)"
+    "$bin_dir/{{ app_name }}" init >/dev/null || note "설정 파일 생성 실패: 설치 뒤 {{ app_name }} init 으로 직접 만들 것"
+  fi
+{%- endif %}
 
   case ":$PATH:" in
     *":$bin_dir:"*) note "설치 완료: {{ app_name }} --help 로 확인" ;;
@@ -322,9 +367,14 @@ EOF
   # --- 앱 고유: 설치 뒤 안내 ---
 {%- if has_config %}
   # shellcheck disable=SC2031  # clean_run 하위 셸의 XDG_CONFIG_HOME 변경은 의도(여기는 사용자 값)
-  note "다음: {{ app_name }} init 으로 설정 파일(${XDG_CONFIG_HOME:-$HOME/.config}/{{ app_name }}/config.yaml)을 만들고 고친 뒤 {{ run_line }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}"
+  if [ "$first_install" -eq 1 ]; then
+    note "다음: 설정 파일(${XDG_CONFIG_HOME:-$HOME/.config}/{{ app_name }}/config.yaml)을 고친 뒤 {{ run_line }} --dry-run{% if has_service %}, {{ app_name }} service install{% endif %}"
+  else
+    note "업데이트 완료: 설정·데이터는 그대로 둠(첫 설치 때만 설정 생성)"
+  fi
 {%- endif %}
   # --- 앱 고유 끝 ---
+  note "제거: curl -fsSL https://github.com/{{ dist_repo }}/raw/main/uninstall.sh | bash (설정·데이터·uv·Python 은 남김)"
 }
 
 main "$@"

@@ -1,0 +1,243 @@
+﻿# {{ app_name }} 제거(Windows x64): 등록한 서비스·백그라운드 실행을 모두 끝낸 뒤 uv tool 로 설치한 프로그램을 지움
+# - 한 줄 제거(배포 저장소 main 의 BOM 없는 사본): irm https://github.com/{{ dist_repo }}/raw/main/uninstall.ps1 | iex
+#   오프라인 묶음은 풀린 폴더의 uninstall.ps1 을 실행(powershell -ExecutionPolicy Bypass -File uninstall.ps1)
+# - 설치가 깨졌거나 옛 판이어도 동작하도록 {{ app_name }} 명령에 의존하지 않고 예약 작업·파일·프로세스를 직접 봄
+{%- if has_service %}
+# - 서비스: 작업 스케줄러 폴더 \{{ app_name }}\ 의 작업 전체(`--name` 으로 등록한 것 포함)를 정지 표지 → 30초 대기 → 시간 초과 때만 강제 종료한 뒤 등록 해제.
+#   예약 작업 조회·해제 예외는 삼키지 않고 "관리자 PowerShell 에서 다시 실행" 안내와 함께 종료 코드 1 로 끝내며 프로그램은 지우지 않음.
+#   상태 폴더에 실행 중인 service-*.run.json 기록이 있는데 작업이 하나도 안 보이면(권한 때문에 조회가 비어 보일 수 있음) 같은 방식으로 종료 1.
+#   정상 해제 뒤 남은 service-*.log 만 있는 것은 기록으로 치지 않음
+# - 백그라운드 실행(`{{ app_name }} background start`): 상태 폴더의 background-*.json 의 pid 와 시작 시각(FILETIME)이 모두 맞는 프로세스만
+#   정지 표지 → 30초 대기 → 시간 초과 때만 프로세스 트리 강제 종료(시작 시각이 다르면 재사용된 pid 라 건드리지 않음)
+{%- endif %}
+# - 설정·로그·데이터·uv·uv 관리형 Python 은 지우지 않고 남긴 폴더를 알림
+# - 다시 실행해도 안전: 이미 지워졌으면 남은 등록만 정리하고 종료 코드 0
+# UTF-8 BOM: 파일 실행용(PS 5.1 -File 은 BOM 없는 UTF-8 을 CP949 로 읽음). irm | iex 용 사본은 fill_install_tags.py 가 BOM 을 떼어 uninstall-iex.ps1 로 만듦
+# 종료 코드: 0 성공, 1 실패(irm | iex 실행은 exit 대신 예외로 끝냄: exit 이면 부른 창이 닫힘)
+# 파일 실행 여부는 블록 인자 ScriptPath 로 판정(irm | iex 는 $null). 블록 안에서만 변수·함수를 두어 iex 를 부른 세션에 남기지 않음
+& {
+    param([string]$ScriptPath, [object[]]$ScriptArgs)
+    $errorBase = $Error.Count
+    $ErrorActionPreference = 'Stop'
+    $oldOutputEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    try {
+        $App = '{{ app_name }}'
+{%- if has_service %}
+        $TaskPath = '\{{ app_name }}\'
+        $StateDir = Join-Path $env:LOCALAPPDATA $App
+        # 정지 대기 초(시험용으로 {{ app_name | upper | replace('-', '_') }}_STOP_WAIT 로 바꿀 수 있음)
+        $StopWait = 30
+        if ($env:{{ app_name | upper | replace('-', '_') }}_STOP_WAIT -match '^\d+$') { $StopWait = [int]$env:{{ app_name | upper | replace('-', '_') }}_STOP_WAIT }
+        # 블록 안 상태: 해제·정지 실패 수
+        $state = @{ Failures = 0 }
+{%- endif %}
+
+        function Note([string]$Message) { [Console]::Error.WriteLine($Message) }
+
+        function Fail([string]$Message) {
+            [Console]::Error.WriteLine($Message)
+            if ($ScriptPath) { exit 1 }
+            # iex 실행: 예외로 끝내야 powershell -Command "irm … | iex" 의 종료 코드가 0 이 아님
+            throw $Message
+        }
+
+        if (@($ScriptArgs).Count -gt 0) {
+            [Console]::Error.WriteLine('사용: uninstall.ps1 (인자 없음)')
+            if ($ScriptPath) { exit 2 }
+            throw '사용: uninstall.ps1 (인자 없음)'
+        }
+
+        # 표준 오류에 쓰는 외부 명령을 조용히 실행하고 종료 코드만 반환(Windows PowerShell 5.1 의 Stop 예외 회피)
+        function Invoke-Quiet([scriptblock]$Block) {
+            $old = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { & $Block *> $null } finally { $ErrorActionPreference = $old }
+            return $LASTEXITCODE
+        }
+{%- if has_service %}
+
+        function Add-Failure([string]$Message) {
+            Note $Message
+            $state.Failures++
+        }
+
+        # 기록 파일(JSON)의 값(없거나 깨졌으면 $null)
+        function Read-Record([string]$Path) {
+            try { return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+        }
+
+        # pid·시작 시각(FILETIME)이 맞는 프로세스 상태: gone(없음) / other(pid 재사용) / ours / unreadable(접근 거부로 시작 시각을 못 읽음)
+        function Get-ProcState($ProcId, $Started) {
+            if (-not $ProcId) { return 'gone' }
+            $p = Get-Process -Id ([int]$ProcId) -ErrorAction SilentlyContinue
+            if (-not $p) { return 'gone' }
+            try {
+                if ($p.HasExited) { return 'gone' }
+                $current = $p.StartTime.ToUniversalTime().ToFileTimeUtc()
+            } catch {
+                return 'unreadable'
+            }
+            if ($null -eq $Started) { return 'other' }
+            if ([int64]$current -eq [int64]$Started) { return 'ours' }
+            return 'other'
+        }
+
+        # 프로세스가 $Seconds 초 안에 끝나면 $true
+        function Wait-ProcGone($ProcId, $Started, [int]$Seconds) {
+            $deadline = (Get-Date).AddSeconds($Seconds)
+            while ((Get-Date) -lt $deadline) {
+                if ((Get-ProcState $ProcId $Started) -in @('gone', 'other')) { return $true }
+                Start-Sleep -Milliseconds 500
+            }
+            return ((Get-ProcState $ProcId $Started) -in @('gone', 'other'))
+        }
+
+        # 1) 예약 작업: 작업 스케줄러 폴더의 작업 목록. 조회 실패는 삼키지 않고 호출한 쪽에서 실패 처리
+        function Get-TasksStrict {
+            try {
+                return @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction Stop)
+            } catch {
+                # 폴더·작업이 없어서 나는 오류만 빈 목록으로 보고, 권한·서비스 오류 등은 그대로 던짐
+                if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { return @() }
+                throw
+            }
+        }
+        function Test-TaskRunning([string]$Name) {
+            $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $Name -ErrorAction SilentlyContinue | Select-Object -First 1
+            return ($t -and $t.State -eq 'Running')
+        }
+
+        $adminHint = '관리자 PowerShell 에서 uninstall.ps1 을 다시 실행'
+        $tasks = @()
+        $queryFailed = $false
+        try { $tasks = @(Get-TasksStrict) } catch {
+            $queryFailed = $true
+            Add-Failure "예약 작업 조회 실패($($_.Exception.Message.Trim())): $adminHint"
+        }
+        # 정상 해제 뒤 남는 service-*.log 는 기록이 아님. 실행 중인 service-*.run.json 만 서비스가 있었다는 근거
+        $liveServiceRecords = @()
+        foreach ($rf in @(Get-ChildItem -LiteralPath $StateDir -Filter 'service-*.run.json' -File -ErrorAction SilentlyContinue)) {
+            $rec = Read-Record $rf.FullName
+            if ($rec -and (Get-ProcState $rec.pid $rec.started) -in @('ours', 'unreadable')) { $liveServiceRecords += $rf }
+        }
+        if (-not $queryFailed -and $tasks.Count -eq 0 -and $liveServiceRecords.Count -gt 0) {
+            Add-Failure "서비스 실행 기록($($liveServiceRecords.Count) 개)은 있는데 예약 작업이 보이지 않음(권한 부족일 수 있음): $adminHint"
+        }
+        foreach ($task in $tasks) {
+            $name = $task.TaskName
+            try {
+                if ($task.State -eq 'Running') {
+                    Note "서비스 정지: $name"
+                    $marker = Join-Path $StateDir "service-$name.stop"
+                    New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+                    New-Item -ItemType File -Path $marker -Force | Out-Null
+                    $deadline = (Get-Date).AddSeconds($StopWait)
+                    while ((Test-TaskRunning $name) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+                    if (Test-TaskRunning $name) {
+                        Note "서비스 정지 시간 초과: $name 강제 종료"
+                        $rec = Read-Record (Join-Path $StateDir "service-$name.run.json")
+                        if ($rec -and (Get-ProcState $rec.pid $rec.started) -eq 'ours') {
+                            Invoke-Quiet { taskkill /PID $rec.pid /T /F } | Out-Null
+                        }
+                        Stop-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction Stop
+                    }
+                    Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
+                }
+                Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $name -Confirm:$false -ErrorAction Stop
+                if (Get-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction SilentlyContinue) {
+                    throw '등록 해제 뒤에도 작업이 남아 있음'
+                }
+                Remove-Item -LiteralPath (Join-Path $StateDir "service-$name.run.json") -ErrorAction SilentlyContinue
+                Note "서비스 등록 해제: $TaskPath$name"
+            } catch {
+                Add-Failure "서비스 해제 실패: $TaskPath$name ($($_.Exception.Message.Trim())): $adminHint"
+            }
+        }
+        if ($tasks.Count -eq 0 -and -not $queryFailed -and $liveServiceRecords.Count -eq 0) { Note '등록된 서비스 없음' }
+
+        # 2) 백그라운드 실행: 기록의 pid 와 시작 시각이 모두 맞는 프로세스만 정지
+        foreach ($rf in @(Get-ChildItem -LiteralPath $StateDir -Filter 'background-*.json' -File -ErrorAction SilentlyContinue)) {
+            if ($rf.Name -like '*.run.json') { continue }
+            $inst = [IO.Path]::GetFileNameWithoutExtension($rf.Name)
+            $rec = Read-Record $rf.FullName
+            $procState = 'gone'
+            if ($rec) { $procState = Get-ProcState $rec.pid $rec.started }
+            $stopFile = Join-Path $StateDir "$inst.stop"
+            $runFile = Join-Path $StateDir "$inst.run.json"
+            if ($procState -in @('gone', 'other')) {
+                # 끝났거나 pid 가 재사용됨(시작 시각이 다름): 프로세스는 건드리지 않고 남은 기록만 지움
+                Remove-Item -LiteralPath $rf.FullName, $runFile, $stopFile -ErrorAction SilentlyContinue
+                Note "백그라운드 기록 정리(실행 중 아님): $inst"
+                continue
+            }
+            Note "백그라운드 실행 정지: $inst (pid $($rec.pid))"
+            New-Item -ItemType File -Path $stopFile -Force | Out-Null
+            if (-not (Wait-ProcGone $rec.pid $rec.started $StopWait)) {
+                # 시작 시각을 못 읽는(unreadable) 프로세스는 내 것인지 확인할 수 없어 강제 종료하지 않음
+                if ($procState -eq 'ours') {
+                    Note "백그라운드 정지 시간 초과: $inst 강제 종료"
+                    Invoke-Quiet { taskkill /PID $rec.pid /T /F } | Out-Null
+                    Wait-ProcGone $rec.pid $rec.started 5 | Out-Null
+                }
+            }
+            if ((Get-ProcState $rec.pid $rec.started) -in @('ours', 'unreadable')) {
+                Remove-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue
+                Add-Failure "백그라운드 정지 실패: $inst (pid $($rec.pid) 가 계속 실행 중)"
+                continue
+            }
+            Remove-Item -LiteralPath $rf.FullName, $runFile, $stopFile -ErrorAction SilentlyContinue
+            Note "백그라운드 실행 정지: $inst"
+        }
+
+        if ($state.Failures -gt 0) {
+            Fail "제거 중단: 위 $($state.Failures) 건을 해결한 뒤 uninstall.ps1 을 다시 실행(프로그램은 지우지 않음)"
+        }
+{%- endif %}
+
+        # 3) 프로그램 삭제: uv 위치(PATH → %USERPROFILE%\.local\bin → 오프라인 묶음의 files\uv\uv.exe)
+        $uv = $null
+        $cmd = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { $uv = $cmd.Source }
+        if (-not $uv -and $env:USERPROFILE) {
+            $candidate = Join-Path $env:USERPROFILE '.local\bin\uv.exe'
+            if (Test-Path -LiteralPath $candidate) { $uv = $candidate }
+        }
+        if (-not $uv -and $ScriptPath) {
+            $candidate = Join-Path (Split-Path -Parent $ScriptPath) 'files\uv\uv.exe'
+            if (Test-Path -LiteralPath $candidate) { $uv = $candidate }
+        }
+        if (-not $uv) {
+            Note '프로그램: uv 없음, 이미 지워진 것으로 봄'
+        } else {
+            $toolDir = ((& $uv tool dir) | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { Fail "uv tool dir 실패: $uv" }
+            if (Test-Path -LiteralPath (Join-Path $toolDir $App)) {
+                $binDir = ((& $uv tool dir --bin) | Out-String).Trim()
+                $version = ''
+                $exe = Join-Path $binDir "$App.exe"
+                if (Test-Path -LiteralPath $exe) {
+                    $text = (& $exe -v 2>$null) -join ' '
+                    if ($text -match '(\d+\.\d+\.\d+)') { $version = $Matches[1] }
+                }
+                & $uv tool uninstall $App
+                if ($LASTEXITCODE -ne 0) { Fail "프로그램 삭제 실패: uv tool uninstall $App (종료 코드 $LASTEXITCODE)" }
+                if ($version) { Note "프로그램 삭제: $App $version" } else { Note "프로그램 삭제: $App" }
+            } else {
+                Note '프로그램: 이미 삭제됨'
+            }
+        }
+
+        $kept = @()
+        $configDir = Join-Path $env:APPDATA $App
+        $localDir = Join-Path $env:LOCALAPPDATA $App
+        if (Test-Path -LiteralPath $configDir) { $kept += "$configDir(설정)" }
+        if (Test-Path -LiteralPath $localDir) { $kept += "$localDir(로그·상태·데이터)" }
+        if ($kept.Count -gt 0) { Note "제거 완료. 남긴 폴더: $($kept -join ', ')" } else { Note '제거 완료.' }
+        Note '설정·데이터는 필요하면 직접 지움. uv·Python 은 지우지 않음'
+        while ($Error.Count -gt $errorBase) { $Error.RemoveAt(0) }
+        if ($ScriptPath) { exit 0 }
+    } finally {
+        if (-not $ScriptPath) { [Console]::OutputEncoding = $oldOutputEncoding }
+    }
+} ({ }.File) $args

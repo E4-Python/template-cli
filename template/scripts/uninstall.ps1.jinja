@@ -113,6 +113,16 @@
                 throw
             }
         }
+        # 작업을 바꿀 권한이 있으면 $true: 켜짐 값을 그대로 다시 써 봄(내용 변화 없음)
+        function Test-TaskWritable([string]$Name) {
+            try {
+                $svc = New-Object -ComObject Schedule.Service
+                $svc.Connect()
+                $t = $svc.GetFolder($TaskPath.TrimEnd('\')).GetTask($Name)
+                $t.Enabled = $t.Enabled
+                return $true
+            } catch { return $false }
+        }
         function Test-TaskRunning([string]$Name) {
             $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $Name -ErrorAction SilentlyContinue | Select-Object -First 1
             return ($t -and $t.State -eq 'Running')
@@ -145,7 +155,13 @@
                 Note "죽은 서비스 기록 정리: $($orphanRecords.Count) 개"
             }
         }
+        # 일반 권한: 해제할 수 없는 작업이 하나라도 있으면 서비스를 멈추기 전에 중단
+        # (멈춘 뒤 해제가 거부되면 프로그램은 남고 서비스만 꺼짐)
+        $denied = @()
+        if (-not $isAdmin) { $denied = @($tasks | Where-Object { -not (Test-TaskWritable $_.TaskName) }) }
+        foreach ($task in $denied) { Add-Failure "서비스 해제 권한 없음: $TaskPath$($task.TaskName) (서비스는 그대로 둠): $adminHint" }
         foreach ($task in $tasks) {
+            if ($denied.Count -gt 0) { break }
             $name = $task.TaskName
             try {
                 $runFile = Join-Path $StateDir "service-$name.run.json"

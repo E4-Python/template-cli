@@ -236,6 +236,14 @@ def test_ps1_service_record_rule_depends_on_admin() -> None:
     assert "$tasks.Count -eq 0 -and $serviceRecords" not in text
 
 
+def test_ps1_checks_permission_before_stopping_service() -> None:
+    """일반 권한으로 해제할 수 없는 서비스는 멈추지 않고 중단(실측: 멈춘 뒤 해제가 거부됨)."""
+    text = _ps1("uninstall.ps1")
+    check = text.index("Where-Object { -not (Test-TaskWritable $_.TaskName) }")
+    skip = text.index("if ($denied.Count -gt 0) { break }")
+    assert check < skip < text.index("서비스 정지: $name")
+
+
 def test_ps1_stop_checks_real_process_not_only_task_state() -> None:
     text = _ps1("uninstall.ps1")
     assert "function Test-RecAlive" in text

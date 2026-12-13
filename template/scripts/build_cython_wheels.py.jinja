@@ -5,6 +5,7 @@
 #     "cython==3.3.2",
 #     "setuptools==84.2.1",
 #     "wheel==0.48.0",
+#     "ziglang==0.17.1; sys_platform == 'linux'",
 # ]
 # ///
 """{{ app_name }} 를 Cython 확장 모듈만 담은 플랫폼 wheel 1개로 빌드.
@@ -15,6 +16,10 @@
 - 단계: uv build --wheel → wheel unpack → compile_package(소스 삭제, Linux strip) →
   Root-Is-Purelib: false → wheel pack → wheel tags --remove(cpXY-cpXY-<플랫폼>)
 - 제3자 의존성은 넣지 않음: 설치할 때 PyPI 에서 받음
+- ``--arch`` 없음: 호스트 wheel 만 ``--out`` 에 만듦.
+  ``--arch x86_64 --arch aarch64``: Cython C 를 한 번만 만들고 CPU 마다 ``--out/<arch>/`` 에
+  wheel 을 만듦(호스트와 다른 CPU 는 ``zig cc`` 교차 컴파일, 플랫폼 태그 ``linux_<arch>``,
+  manylinux 태그는 호출하는 워크플로가 붙임)
 - 결과는 stdout JSON, 진행은 stderr. 실패하면 종료 코드 1
 """
 
@@ -30,6 +35,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -40,6 +46,11 @@ from compile_package import (  # noqa: E402 같은 폴더 모듈(경로 추가 �
     EXTENSION_SUFFIXES,
     SOURCE_SUFFIXES,
     compile_packages,
+    extension_suffixes,
+    find_sources,
+    generate_c,
+    host_arch,
+    is_cross,
     result_ok,
 )
 
@@ -50,6 +61,7 @@ TARGET = ("{{ app_name }}", "{{ package_name }}")
 # 비공개 의존성 저장소 주소: wheel 안에 남으면 실패
 FORBIDDEN_TEXT = ({% for d in dist_deps %}"{{ d.repo }}"{{ "," if loop.length == 1 else ("" if loop.last else ", ") }}{% endfor %})
 COMMAND_TIMEOUT = 600
+ARCHES = ("x86_64", "aarch64")
 _CREDENTIAL_RE = re.compile(r"://[^/@\s]+@")
 
 
@@ -127,18 +139,26 @@ def wheel_cli(*args: str) -> str:
     return run([sys.executable, "-m", "wheel", *args])
 
 
-def compile_wheel(
-    wheel: Path, dist: str, package: str, work: Path, jobs: int, tags: tuple[str, str, str]
-) -> tuple[Path, dict[str, object]]:
-    """일반 wheel 하나를 확장 모듈 wheel 로 변환, (결과 wheel, 컴파일 결과) 반환."""
-    unpack_dir = work / "unpack"
-    pack_dir = work / "pack"
+def unpack_wheel(wheel: Path, unpack_dir: Path) -> Path:
+    """wheel 을 펼치고 펼친 루트 폴더 반환."""
     wheel_cli("unpack", "--dest", str(unpack_dir), str(wheel))
     roots = [p for p in unpack_dir.iterdir() if p.is_dir()]
     if len(roots) != 1:
         raise RuntimeError(f"wheel 펼치기 결과 이상: {wheel.name} 폴더 {len(roots)}개")
-    root = roots[0]
-    [result] = compile_packages(root, [(package, dist)], jobs)
+    return roots[0]
+
+
+def compile_wheel(
+    root: Path,
+    dist: str,
+    package: str,
+    pack_dir: Path,
+    jobs: int,
+    tags: tuple[str, str, str],
+    arch: str | None = None,
+) -> tuple[Path, dict[str, object]]:
+    """펼친 wheel 루트를 확장 모듈 wheel 로 변환, (결과 wheel, 컴파일 결과) 반환."""
+    [result] = compile_packages(root, [(package, dist)], jobs, arch)
     if not result_ok(result):
         raise RuntimeError(f"{package} 컴파일 검사 실패: {json.dumps(result, ensure_ascii=False)}")
     set_platlib(root)
@@ -164,7 +184,9 @@ def compile_wheel(
     return tagged[0], result
 
 
-def inspect_wheel(path: Path, forbidden: list[str]) -> dict[str, object]:
+def inspect_wheel(
+    path: Path, forbidden: list[str], suffixes: tuple[str, ...] = EXTENSION_SUFFIXES
+) -> dict[str, object]:
     """wheel 안 확장 모듈 수, 남은 소스·부산물, 금지 문자열 검사 결과."""
     extensions: list[str] = []
     leftovers: list[str] = []
@@ -172,7 +194,7 @@ def inspect_wheel(path: Path, forbidden: list[str]) -> dict[str, object]:
     encoded = [(text, text.encode("utf-8")) for text in forbidden if text]
     with zipfile.ZipFile(path) as zf:
         for name in zf.namelist():
-            if ".dist-info/" not in name and name.endswith(EXTENSION_SUFFIXES):
+            if ".dist-info/" not in name and name.endswith(suffixes):
                 extensions.append(name)
             elif name.endswith(SOURCE_SUFFIXES + BUILD_ARTIFACT_SUFFIXES):
                 leftovers.append(name)
@@ -213,35 +235,86 @@ def replace_outputs(built: list[Path], out_dir: Path) -> list[Path]:
 
 
 def build_all(
-    project: Path, out_dir: Path, jobs: int, platform_tag: str | None
+    project: Path,
+    out_dir: Path,
+    jobs: int,
+    platform_tag: str | None,
+    arches: list[str] | None = None,
 ) -> dict[str, object]:
-    """wheel 빌드·변환·검사 후 결과 사전 반환."""
+    """wheel 빌드·변환·검사 후 결과 사전 반환.
+
+    ``arches`` 없음: 호스트 wheel 하나를 ``out_dir`` 에. 있음: Cython C 를 한 번만 만들고
+    CPU 마다 ``out_dir/<arch>/`` 에 wheel 하나씩.
+    """
     python_tag, abi_tag, default_platform = interpreter_tags()
-    tags = (python_tag, abi_tag, platform_tag or default_platform)
     dist, package = TARGET
+    problems: list[str] = []
+    reports: list[dict[str, object]] = []
+    results: list[dict[str, object]] = []
+    per_arch: dict[str, object] = {}
     with tempfile.TemporaryDirectory(prefix="cython-wheel-") as tmp:
         work = Path(tmp)
         log.info("%s 빌드", dist)
         plain = build_wheel(project, work / "plain")
-        wheel, result = compile_wheel(plain, dist, package, work / "conv", jobs, tags)
         # 빌드 위치·사용자 홈 절대 경로도 바이너리에 남으면 실패
         forbidden = [*FORBIDDEN_TEXT, str(work), str(Path.home()), str(project)]
-        report = inspect_wheel(wheel, forbidden)
-        placed = replace_outputs([wheel], out_dir)
-    problems = check_outputs(placed, python_tag)
-    if not report["extensions"]:
-        problems.append(f"확장 모듈 없음: {report['file']}")
-    if report["leftovers"] or report["forbidden_hits"]:
-        problems.append(f"누출 검사 실패: {report['file']}")
-    return {
+        if not arches:
+            tags = (python_tag, abi_tag, platform_tag or default_platform)
+            root = unpack_wheel(plain, work / "conv" / "unpack")
+            wheel, result = compile_wheel(root, dist, package, work / "conv" / "pack", jobs, tags)
+            report = inspect_wheel(wheel, forbidden)
+            placed = replace_outputs([wheel], out_dir)
+            targets = [(None, tags, placed, report, result, 0.0)]
+        else:
+            base = unpack_wheel(plain, work / "base")
+            sources, _ = find_sources(base / package)
+            started = time.monotonic()
+            generate_c(sources, base)  # Cython C 는 CPU 와 무관: 한 번만 만듦
+            log.info("Cython C 생성 %.1f초", time.monotonic() - started)
+            targets = []
+            for arch in arches:
+                started = time.monotonic()
+                tags = (python_tag, abi_tag, f"linux_{arch}")
+                arch_dir = work / arch
+                root = arch_dir / "unpack" / base.name
+                shutil.copytree(base, root)
+                wheel, result = compile_wheel(
+                    root, dist, package, arch_dir / "pack", jobs, tags, arch
+                )
+                report = inspect_wheel(wheel, forbidden, extension_suffixes(arch))
+                placed = replace_outputs([wheel], out_dir / arch)
+                seconds = round(time.monotonic() - started, 1)
+                log.info("%s 컴파일·포장 %.1f초", arch, seconds)
+                targets.append((arch, tags, placed, report, result, seconds))
+    for arch, tags, placed, report, result, seconds in targets:
+        label = f"[{arch}] " if arch else ""
+        problems.extend(f"{label}{p}" for p in check_outputs(placed, python_tag))
+        if not report["extensions"]:
+            problems.append(f"{label}확장 모듈 없음: {report['file']}")
+        if report["leftovers"] or report["forbidden_hits"]:
+            problems.append(f"{label}누출 검사 실패: {report['file']}")
+        reports.append(report)
+        results.append(result)
+        if arch:
+            per_arch[arch] = {
+                "tags": list(tags),
+                "out": str(out_dir / arch),
+                "seconds": seconds,
+                "cross": is_cross(arch),
+            }
+    first_tags = list(targets[0][1])
+    summary: dict[str, object] = {
         "ok": not problems,
         "problems": problems,
         "python": sys.version.split()[0],
-        "tags": list(tags),
+        "tags": first_tags,
         "out": str(out_dir),
-        "wheels": [report],
-        "packages": [result],
+        "wheels": reports,
+        "packages": results,
     }
+    if arches:
+        summary["arches"] = per_arch
+    return summary
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -251,6 +324,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "예: uv run --script scripts/build_cython_wheels.py --out dist/wheels\n"
             "    (Windows PowerShell 도 같은 명령, MSVC Build Tools 필요)\n"
+            "예(두 CPU): uv run --script scripts/build_cython_wheels.py --out dist/wheels "
+            "--arch x86_64 --arch aarch64\n"
             "종료 코드: 0 성공, 1 실패, 2 사용법 오류"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -268,6 +343,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--platform-tag", help="wheel 플랫폼 태그 직접 지정(기본: 현재 인터프리터 플랫폼)"
     )
     parser.add_argument(
+        "--arch",
+        action="append",
+        choices=ARCHES,
+        help="대상 CPU, 반복 가능. 주면 --out/<arch>/ 에 CPU 별 wheel(태그 linux_<arch>) 생성",
+    )
+    parser.add_argument(
         "-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1), help="병렬 빌드 수"
     )
     return parser
@@ -279,12 +360,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.jobs < 1:
         print("--jobs 는 1 이상", file=sys.stderr)
         return 2
+    if args.arch and args.platform_tag:
+        print("--arch 와 --platform-tag 는 함께 쓸 수 없음", file=sys.stderr)
+        return 2
+    if args.arch and len(set(args.arch)) != len(args.arch):
+        print("--arch 중복", file=sys.stderr)
+        return 2
+    if args.arch and host_arch() not in ARCHES:
+        print(f"호스트 CPU 미지원: {host_arch()}", file=sys.stderr)
+        return 2
     project = args.project.resolve()
     if not (project / "pyproject.toml").is_file():
         print(f"프로젝트 확인 실패: {project / 'pyproject.toml'} 없음", file=sys.stderr)
         return 2
     try:
-        result = build_all(project, args.out.resolve(), args.jobs, args.platform_tag)
+        result = build_all(project, args.out.resolve(), args.jobs, args.platform_tag, args.arch)
     except (RuntimeError, ValueError, OSError) as exc:
         log.error("wheel 빌드 실패: %s", redact(str(exc)))
         return 1

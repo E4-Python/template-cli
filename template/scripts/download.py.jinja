@@ -561,10 +561,11 @@ def uv_version(uv: Path) -> str:
 
 
 def list_pythons(uv: Path) -> list[dict[str, Any]]:
-    """uv 가 아는 받을 수 있는 Python 목록(모든 OS)."""
-    text = run_uv(
-        uv, ["python", "list", "--all-platforms", "--only-downloads", "--output-format", "json"]
-    )
+    """uv 가 아는 받을 수 있는 Python 목록(모든 OS·CPU)."""
+    # --all-platforms 는 OS 만 넓히고 CPU 는 이 PC 것만 남김:
+    # x86_64 PC 에서 arm64 묶음을 만들려면 --all-arches 도 필요
+    args = ["python", "list", "--all-platforms", "--all-arches", "--only-downloads"]
+    text = run_uv(uv, [*args, "--output-format", "json"])
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:

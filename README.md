@@ -5,9 +5,10 @@ e4cli(`E4-Python/cli-base`) 기반 배포용 CLI 프로그램 저장소를 만�
 생성되는 저장소는 다음을 갖춘다.
 
 - CLI 공통 틀: `-v` 판 출력, 종료 코드(0·1·2·130), 로그 옵션, 질문에 따라 설정 찾기·`init`·service/background·`--health-check`
-- 배포: Cython wheel(Windows·manylinux) 개발판 자동·정식판 수동 릴리스, 공개 배포 저장소(`<이름>-dist`) 복사, 설치 스크립트
-  (`install.sh`·`install.ps1`, SHA256SUMS 대조), 인터넷 없는 PC 용 오프라인 설치 묶음 zip(`download.sh`·`download.ps1`,
-  설치·제거 스크립트 `setup.*`·`uninstall.*`), 선택으로 컨테이너 이미지(GHCR)
+- 배포: Cython wheel(Windows x86_64, Linux x86_64·aarch64 glibc 2.28 이상) 개발판 자동·정식판 수동 릴리스, 공개 배포 저장소(`<이름>-dist`) 복사,
+  설치·업데이트 스크립트(`install.sh`·`install.ps1`, SHA256SUMS 대조, 다시 실행하면 바뀐 패키지만 갱신)와 제거 스크립트(`uninstall.sh`·`uninstall.ps1`,
+  서비스·백그라운드 실행 정리), 인터넷 없는 PC 용 오프라인 묶음 zip(`download.sh`·`download.ps1` 이 플랫폼마다 만들고, 묶음 안 `setup.*`·`uninstall.*` 와 `files/`), 선택으로 컨테이너 이미지(GHCR)
+- 생성되는 README 와 배포 저장소 README 는 소개 → 설치(온라인·오프라인) → 사용 → 업데이트 → 제거 → 문서 순서이고, 상세는 `docs/setup.md` 에 둔다
 - 저장소 규칙: main 직접 push 차단 hook, PR 제목 검사, 개발판 정리, AGENTS.md
 
 ## 사용

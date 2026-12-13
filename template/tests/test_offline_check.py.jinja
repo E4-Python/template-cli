@@ -86,21 +86,19 @@ def test_build_mirror_rejects_hash_mismatch(oc: ModuleType, tmp_path: Path) -> N
 
 
 def test_overlay_replaces_adds_and_rebuilds_sums(oc: ModuleType, tmp_path: Path) -> None:
-    root = _release(tmp_path, {"install-offline.sh": b"old", "a.whl": b"w"})
+    root = _release(tmp_path, {"setup.sh": b"old", "a.whl": b"w"})
     tag_dir = oc.build_mirror(root.as_uri(), TAG, tmp_path / "mirror")
     new_sh = tmp_path / "new.sh"
     new_sh.write_bytes(b"new")
     new_ps1 = tmp_path / "new.ps1"
     new_ps1.write_bytes(b"ps1")
-    changed = oc.apply_overlay(
-        tag_dir, {"install-offline.sh": new_sh, "install-offline.ps1": new_ps1}
-    )
-    assert changed == ["install-offline.ps1(추가)", "install-offline.sh(덮음)"]
+    changed = oc.apply_overlay(tag_dir, {"setup.sh": new_sh, "setup.ps1": new_ps1})
+    assert changed == ["setup.ps1(추가)", "setup.sh(덮음)"]
     sums = oc.parse_sums((tag_dir / "SHA256SUMS").read_text(encoding="utf-8"))
     assert sums == {
         "a.whl": _sha(b"w"),
-        "install-offline.ps1": _sha(b"ps1"),
-        "install-offline.sh": _sha(b"new"),
+        "setup.ps1": _sha(b"ps1"),
+        "setup.sh": _sha(b"new"),
     }
     assert "SHA256SUMS" not in sums
 

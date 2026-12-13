@@ -149,3 +149,11 @@ def test_verify_image_checks_elf_cpu_per_platform() -> None:
     assert "Advanced Micro Devices X86-64" in text and "AArch64" in text
     assert "readelf -h" in text
 {%- endif %}
+
+
+def test_offline_check_skips_release_dry_run() -> None:
+    """dry run 은 새 Release 가 없어 건너뜀. 두 파일의 이름이 같아야 함."""
+    title = re.search(r"inputs\.dry_run && '([^']+)'", _load("release.yml")["run-name"])
+    assert title is not None
+    condition = _load("offline-check.yml")["jobs"]["runner"]["if"]
+    assert f"github.event.workflow_run.display_title != '{title.group(1)}'" in condition

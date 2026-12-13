@@ -58,11 +58,13 @@ env:
 
 jobs:
   runner:
-    # release 가 실패했거나 개발판 push 면 건너뜀(수동·cut 의 workflow_dispatch 실행은 받음)
+    # release 가 실패했거나 개발판 push·dry run 이면 건너뜀(수동·cut 의 workflow_dispatch 실행은 받음).
+    # dry run 은 새 Release 가 없어 지난 판을 새 스크립트 기준으로 검사하다 실패한다(release.yml run-name 과 같은 값)
 {%- raw %}
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.display_title != 'release (dry run)' &&
       (github.event.workflow_run.event == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v'))))
     runs-on: ${{ vars.RUNNER_LIGHT }}

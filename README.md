@@ -118,5 +118,6 @@ CI/CD 가 공용 워크플로 호출로 바뀌기 전 판(v0.2 이하)에서 만
 - `release.yml`·`ci.yml` 의 앱 고유 구간에 적었던 값을 옮긴다: 시험 마커·추가 파일·설치 인자 → `.github/config/test.toml`,
   빌드 전 준비 → `scripts/ci_prepare.sh`, 설치본 스모크 → `scripts/ci_smoke.sh`. CI 제한 시간은 공용 쪽이 정한다.
 - `automerge` 라벨을 만들고, GitHub App(`DIST_APP_ID`)의 설치 대상에 소스 저장소도 넣는다.
-- 워크플로를 바꾸는 PR 이라 자동 병합되지 않는다. `ci.yml` 을 그 브랜치에서 수동 실행할 수 있는 것은 main 에 `workflow_dispatch` 가 있는
-  `ci.yml` 이 들어간 뒤부터이므로, 이번 PR 은 로컬 검사로 확인하고 손으로 병합한다.
+- `copier update` 는 `release.yml`·`ci.yml` 에 충돌을 남긴다. 앱 고유 값을 먼저 옮겨 적고, 두 파일은 같은 답으로 새로 만든 파일로 통째로 바꾼다.
+- 워크플로를 바꾸는 PR 이라 자동 병합되지 않는다. `gh workflow run ci.yml --ref <작업 브랜치>` 로 그 브랜치를 검사하고(main 의 `ci.yml` 에
+  `workflow_dispatch` 가 아직 없어도 된다) 통과하면 손으로 병합한다.

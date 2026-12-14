@@ -148,11 +148,14 @@ def test_config_hooks_exist() -> None:
 def test_release_assets_match_public_lists(tmp_path: Path) -> None:
     """정식판 첨부 = 공개 Release 파일 + 공개 저장소 main 전용 파일(남거나 모자라면 배포 실패)."""
     release = _config("release")
+    # 앱 conftest 의 자동 fixture 가 tmp_path 에 파일을 둘 수 있어 하위 폴더를 씀
+    asset_dir = tmp_path / "assets"
+    asset_dir.mkdir()
     proc = _run_hook(
-        release["assets"], CHANNEL="release", RELEASE_TAG="v1.2.3", ASSET_DIR=str(tmp_path)
+        release["assets"], CHANNEL="release", RELEASE_TAG="v1.2.3", ASSET_DIR=str(asset_dir)
     )
     assert proc.returncode == 0, proc.stderr
-    made = {p.name for p in tmp_path.iterdir()}
+    made = {p.name for p in asset_dir.iterdir()}
     main_sources = {item.partition("=")[0] for item in release["public_main_files"]}
     assert made == set(release["public_files"]) | main_sources
     assert {"uninstall.sh", "uninstall.ps1"} <= set(release["public_files"])
@@ -160,20 +163,22 @@ def test_release_assets_match_public_lists(tmp_path: Path) -> None:
     for item in release["public_main_files"]:
         source, _, target = item.partition("=")
         if (target or source).endswith(".ps1"):
-            assert not (tmp_path / source).read_bytes().startswith(b"\xef\xbb\xbf"), item
+            assert not (asset_dir / source).read_bytes().startswith(b"\xef\xbb\xbf"), item
 
 
 @needs_bash
 def test_dev_assets_are_install_scripts_only(tmp_path: Path) -> None:
+    asset_dir = tmp_path / "assets"
+    asset_dir.mkdir()
     proc = _run_hook(
         _config("release")["assets"],
         CHANNEL="dev",
         RELEASE_TAG="1.2.3.dev4-g1a2b3c4",
-        ASSET_DIR=str(tmp_path),
+        ASSET_DIR=str(asset_dir),
     )
     assert proc.returncode == 0, proc.stderr
     expected = {"install.sh", "install.ps1"{% if has_config %}, "config.example.yaml"{% endif %}}
-    assert {p.name for p in tmp_path.iterdir()} == expected
+    assert {p.name for p in asset_dir.iterdir()} == expected
 
 
 @needs_bash

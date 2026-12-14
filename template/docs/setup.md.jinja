@@ -11,20 +11,21 @@ template-cli 가 copier 답으로 만드는 문서다(손으로 고치지 않음
 3. `uv lock` 으로 `uv.lock` 을 만들어 커밋한다(비공개 git 의존을 받으므로 `gh auth setup-git` 등 GitHub 자격 증명이 필요).
 4. 저장소 secret:
 {%- for d in dist_deps %}
-   - `{{ d.repo.split('/')[1] | upper | replace('-', '_') | replace('.', '_') }}_TOKEN`: `{{ d.repo }}` 읽기 토큰(CI 의 `uv sync`)
+   - `{{ d.repo.split('/')[1] | upper | replace('-', '_') | replace('.', '_') }}_TOKEN`: `{{ d.repo }}` 읽기 전용 토큰(PR 검사가 비공개 의존을 받을 때만 씀, `ci.yml` 의 `git_credentials`)
 {%- endfor %}
-   - `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY`: 배포 저장소 쓰기용 조직 GitHub App(E4-Actions `python-wheels` 의 "공개 배포" 참고)
-5. 저장소 변수 `ARC_STATUS_URL`(조직 러너 상태 주소): `ci.yml`·`release.yml` 맨 앞
-   `runner` job(`E4-Actions/workflows/actions/pick-runner@v1`)이 역할(linux·linux-large·windows)→러너 라벨 map 을 만들어
-   나머지 job 의 `runs-on`·`runner_*` 입력에 준다. 상태 조회가 실패하면 GitHub 호스트 러너로 넘어가지 않고 실패한다.
-   저장소 변수 `RUNNER_LIGHT`(값 `arc-linux-low`)는 앞단 `runner`·`version` job 과 `pr-title`·`prune` 호출이 쓸 러너 라벨이다.
+   - `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY`: 배포 저장소 쓰기용 조직 GitHub App(E4-Actions `python-wheels` 의 "공개 배포" 참고).
+     PR 자동 병합에도 쓰므로 이 소스 저장소도 App 설치 대상(Contents 쓰기)에 넣는다. 없으면 병합 큐가 시작하자마자 실패한다
+5. 저장소 변수 `ARC_STATUS_URL`(조직 러너 상태 주소): 공용 CI·릴리스 워크플로와 `offline-check.yml` 이
+   맨 앞에서 역할(linux·windows 등)→러너 라벨 map 을 받아 나머지 job 에 준다. 상태 조회가 실패하면 GitHub 호스트 러너로 넘어가지 않고 실패한다.
+   저장소 변수 `RUNNER_LIGHT`(값 `arc-linux-low`)는 판 계산·PR 고르기 같은 가벼운 job 과 `pr-title`·`prune` 이 쓸 러너 라벨이다.
    반드시 설정해야 하며 GitHub 호스트 러너(`ubuntu-latest`)로 가는 기본값은 없다(ARC 가 멈추면 앞단 job 이 queued 로 머물고 릴리스도 멈춘다).
 6. 공개 배포 저장소 `{{ dist_repo }}` 를 만들고(E4-Actions `scripts/create_dist_repo.py`) GitHub App 설치 대상에 추가한다.
    README 원본은 이 저장소의 `dist/README.md`.
 7. 앱 소유 파일(`README.md`, `src/{{ package_name }}/cli.py`{% if has_config %}·`config.py`·`config.example.yaml`{% endif %}, `tests/test_cli.py`)에 앱 옵션·본 동작을 쓴다.
    e4cli 배선은 `src/{{ package_name }}/_wiring.py`·`tests/test_wiring.py` 가 답으로 관리하니 고치지 않는다.
    다른 템플릿 파일은 `# --- 앱 고유` 구간만 고치고, 그 밖을 고쳐야 하면 template-cli 에 먼저 반영한다.
-8. 첫 정식판은 `release.yml` 수동 실행(`dry_run` 으로 먼저 확인).
+8. 자동 병합 라벨을 만든다: `gh label create automerge`. `.github/config/test.toml` 의 앱 고유 구간에 건너뛸 pytest 마커·시험용 설치 인자를 적는다.
+9. 첫 정식판은 `release.yml` 수동 실행(`dry_run` 으로 먼저 확인).
 
 ## `_wiring` 과 앱의 약속
 
@@ -217,10 +218,14 @@ CI 로 못 보는 것: 표준 사용자 SSH(CIM 거부), VC++ 런타임이 없�
 
 ## 릴리스·CI 공통 운영
 
-- **판 계산**: 저장소에 판을 적지 않고(`hatch-vcs`) git 태그 `vX.Y.Z` 와 Conventional Commits 로 CI 가 계산한다. 태그를 손으로 push 하지 않는다.
+- **판 계산**: 저장소에 판을 적지 않고(`hatch-vcs`) git 태그 `vX.Y.Z` 와 Conventional Commits 로 CI 가 계산한다. 태그를 손으로 push 하지 않는다(아래 예외만 빼고).
 - **개발판·정식판**: `main` push 마다 개발판(`X.Y.Z.devN-g<sha>`, 최근 5개 보관, `prune.yml` 로 정리)이 나가고, 정식판은 `release.yml` 수동 실행(`dry_run=true` 확인 → `dry_run=false`)으로 낸다.
-- **릴리스 흐름(빌드 → 검사 → 마무리)**: 공용 워크플로 `python-wheels` 의 입력 `stage` 로 나눈다. `build` 는 입력 검사·wheel 빌드만, `finish` 는 같은 실행의 아티팩트로 시험·Release·배포를 하고,
-  기본 `all` 은 한 번에 한다. 이미지(`has_docker`)는 wheel 빌드 뒤 wheel 시험·Release 와 이미지 빌드·검증이 나란히 돌고 둘 다 통과한 뒤에 태그를 올린다.
+- **순서와 값의 위치**: 순서는 공용 저장소 `E4-Actions/workflows`(`python-ci.yml`·`python-release.yml`, `@v1`)에 있고, 이 저장소의 워크플로 파일은 시작 조건·권한·secret 만 적은 호출 파일이다.
+  값은 `.github/config/build.toml`(무엇을 만드는지)·`test.toml`(어떻게 시험하는지)·`release.toml`(어디에 올리는지), 긴 명령은 `scripts/ci_*.sh` 에 둔다. 항목 설명은 공용 저장소 README 의 "설정 파일" 을 본다.
+- **PR 검사·자동 병합**: PR 이벤트가 `ci-wake.yml` → main 의 `ci.yml` 을 깨우고, 큐가 PR 을 하나씩 최신 main 과 합쳐 ruff·pytest(`skip_markers` 제외)·wheel 빌드를 본다. `automerge` 라벨이 있으면 squash 병합한다.
+  결과는 커밋 상태 `merge-queue` 에 남는다. `.github/workflows/` 를 바꾼 PR 은 큐에서 빠지므로 그 브랜치에서 `ci.yml` 을 수동 실행해 통과한 뒤 손으로 병합한다. 큐는 `offline-check.yml` 결과를 기다리지 않는다.
+- **릴리스 흐름**: 개발판은 빌드 → 시험{% if has_docker %}·이미지 검사{% endif %} → Release{% if has_docker %} → 이미지 올리기{% endif %} → 오래된 개발판 정리 순서다. main 에서 내는 정식판은 같은 커밋의 개발판을 확인해 판 번호만 바꾸고 설치·기동을 본 뒤 배포한다(pytest·`install_check` 는 개발판에서 통과).
+  개발판을 쓸 수 없거나 `release/*`·태그 push 면 전체를 빌드·시험한다. 워크플로 파일이 main 과 다른 커밋에서는 실행이 알려 주는 명령으로 태그를 직접 push 한다.
 - **CPU**: Cython 이 만드는 C 코드는 CPU 와 무관하므로 한 번만 만들고, 같은 러너에서 x86_64 와 aarch64 를 나란히 컴파일한다(`--arch`, 교차 컴파일러 `zig cc` 대상 `aarch64-linux-gnu.2.28`).
   wheel 은 `manylinux_2_28_x86_64`·`manylinux_2_28_aarch64`(Windows `win_amd64`)이고 ARM64 시험(설치·pytest·기동)은 에뮬레이션으로 한다. 서비스 등록·제거처럼 커널·systemd 가 필요한 시험은 VM 에서 한다.
 - **공개 배포 승격**: 정식판 wheel 과 `install.sh`·`install-iex.ps1`·`uninstall.sh`·`uninstall-iex.ps1`·`download.sh`·`download-iex.ps1`{% if has_config %}·`config.example.yaml`{% endif %}·`dist/README.md` 는 `{{ dist_repo }}` 의 `staging` 에 쓴 뒤 Linux·Windows 설치 스모크(한 줄 설치, 한 줄 제거와 삭제 확인, 묶음 `--os all --check`)를 통과하면 `main` 으로 승격된다. 정식판이 나오면 Release 노트에 지난 판 대비 주요 변경(호환 깨짐 먼저)과 그 밖의 변경을 요약해 소스·배포 양쪽에 반영한다(설치 안내 반복·비공개 내부 정보 금지).
@@ -234,5 +239,5 @@ CI 로 못 보는 것: 표준 사용자 SSH(CIM 거부), VC++ 런타임이 없�
   docker run --rm {{ app_name }}:dev {% if run_command %}{{ run_command }} {% endif %}--dry-run
   ```
 {%- endif %}
-- **러너·의존성**: `ci.yml`·`release.yml` 앞단의 `runner` job 이 `ARC_STATUS_URL` 에서 역할별 러너 라벨을 받는다(실패하면 GitHub 호스트 러너로 넘어가지 않고 멈춘다). `release.yml` 의 wheel·이미지 빌드는 공개 배포 저장소 wheel 만 써서 읽기 토큰이 필요 없고, PR CI 의 `uv sync` 만 비공개 git 의존 토큰을 쓴다.
+- **러너·의존성**: 공용 워크플로가 `ARC_STATUS_URL` 에서 역할별 러너 라벨을 받는다(실패하면 GitHub 호스트 러너로 넘어가지 않고 멈춘다). 릴리스의 wheel·이미지 빌드는 공개 배포 저장소 wheel 만 써서 읽기 토큰이 필요 없고, PR 검사만 비공개 git 의존 토큰을 쓴다(`ci.yml` 의 `git_credentials`).
 - **시험 병렬**: `pytest-xdist` 는 선택이다(`pytest -n auto`). 시험이 짧은 저장소는 오히려 느려질 수 있으니 재어 보고 넣는다.

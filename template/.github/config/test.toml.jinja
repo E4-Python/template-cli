@@ -1,0 +1,11 @@
+# 무엇을 어떻게 시험하는지(항목 설명: E4-Actions/workflows README 의 "설정 파일")
+smoke = "scripts/ci_smoke.sh"                # 설치 직후 기동 확인
+install_check = "scripts/ci_post_install.sh" # 설치 스크립트 2회(설치·갱신) + 설치된 판 확인 + 제거 확인
+{%- if has_docker %}
+image_check = "scripts/ci_verify_image.sh"   # push 전 이미지 확인
+{%- endif %}
+# --- 앱 고유: 건너뛸 pytest 마커(PR 검사·설치본 시험 공통)·추가 파일·설치 인자 ---
+# 예: skip_markers = ["rtsp"], skip_markers_windows = ["mqtt"](Windows 에서 더 건너뜀),
+#     extra_files = ["deploy/example.yaml"](설치본 시험에 tests 와 함께 옮김), install_args = "--torch-backend cpu"
+skip_markers = []
+# --- 앱 고유 끝 ---

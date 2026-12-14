@@ -1,0 +1,14 @@
+# PR 이벤트가 오면 main 의 ci.yml 을 띄운다. PR 코드는 받지 않는다
+name: ci-wake
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, labeled, ready_for_review]
+
+permissions: {}
+
+jobs:
+  wake:
+    uses: E4-Actions/workflows/.github/workflows/ci-wake.yml@v1
+    permissions:
+      actions: write # ci.yml 띄우기

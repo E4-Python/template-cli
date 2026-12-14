@@ -9,6 +9,7 @@ e4cli(`E4-Python/cli-base`) 기반 배포용 CLI 프로그램 저장소를 만�
   설치·업데이트 스크립트(`install.sh`·`install.ps1`, SHA256SUMS 대조, 다시 실행하면 바뀐 패키지만 갱신)와 제거 스크립트(`uninstall.sh`·`uninstall.ps1`,
   서비스·백그라운드 실행 정리), 인터넷 없는 PC 용 오프라인 묶음 zip(`download.sh`·`download.ps1` 이 플랫폼마다 만들고, 묶음 안 `setup.*`·`uninstall.*` 와 `files/`), 선택으로 컨테이너 이미지(GHCR)
 - 생성되는 README 와 배포 저장소 README 는 소개 → 설치(온라인·오프라인) → 사용 → 업데이트 → 제거 → 문서 순서이고, 상세는 `docs/setup.md` 에 둔다
+- CI/CD: 공용 `E4-Actions/workflows`(`@v1`)를 부르는 짧은 호출 파일과 설정 파일(`.github/config/{build,test,release}.toml`)·훅(`scripts/ci_*.sh`). `automerge` 라벨로 PR 자동 병합
 - 저장소 규칙: main 직접 push 차단 hook, PR 제목 검사, 개발판 정리, AGENTS.md
 
 ## 사용
@@ -97,7 +98,8 @@ scripts/check_generated.sh update          # 답 바꿔 update(minimal → has_c
 scripts/check_generated.sh update-sub      # 같은 것을 하위 명령(live,batch) 구조로
 ```
 
-조합마다 생성 → 셸 문법(`bash -n`·shellcheck)·워크플로 YAML·남은 템플릿 문법 검사 → 공개 `E4-Python/cli-base-dist` 의 e4cli
+조합마다 생성 → 셸 문법(`bash -n`·shellcheck)·워크플로 YAML·남은 템플릿 문법 검사,
+공용 `app_config.py`(공개 `E4-Actions/workflows` 의 `v1`, `APP_CONFIG=<경로>` 로 바꿈)로 생성된 설정 파일 검사 → 공개 `E4-Python/cli-base-dist` 의 e4cli
 wheel(SHA256SUMS 대조, Python 3.15) 설치 → `ruff check`·`ruff format --check`·`pytest` 를 돌린다. 토큰을 쓰지 않는다.
 `update`·`update-sub` 는 minimal 로 생성·커밋한 뒤 `copier update -d has_config=true`, 이어서 `-d has_service=true` 를 하고 단계마다
 `--help` 의 `--config`·`init`(·`service`), `init <폴더>` 의 파일 생성, 검사(ruff·pytest, test_wiring 포함)를 확인한다. has_service 를 켠 뒤에는 앱 소유 cli.py 를 안 고친 상태에서
@@ -110,3 +112,11 @@ wheel(SHA256SUMS 대조, Python 3.15) 설치 → `ruff check`·`ruff format --ch
 ## 판
 
 git 태그 `vX.Y.Z` 다. `copier update` 는 태그 기준으로 받으므로 병합 뒤 main 에 태그를 단다.
+
+CI/CD 가 공용 워크플로 호출로 바뀌기 전 판(v0.2 이하)에서 만든 저장소를 갱신할 때 손으로 할 일:
+
+- `release.yml`·`ci.yml` 의 앱 고유 구간에 적었던 값을 옮긴다: 시험 마커·추가 파일·설치 인자 → `.github/config/test.toml`,
+  빌드 전 준비 → `scripts/ci_prepare.sh`, 설치본 스모크 → `scripts/ci_smoke.sh`. CI 제한 시간은 공용 쪽이 정한다.
+- `automerge` 라벨을 만들고, GitHub App(`DIST_APP_ID`)의 설치 대상에 소스 저장소도 넣는다.
+- 워크플로를 바꾸는 PR 이라 자동 병합되지 않는다. `ci.yml` 을 그 브랜치에서 수동 실행할 수 있는 것은 main 에 `workflow_dispatch` 가 있는
+  `ci.yml` 이 들어간 뒤부터이므로, 이번 PR 은 로컬 검사로 확인하고 손으로 병합한다.

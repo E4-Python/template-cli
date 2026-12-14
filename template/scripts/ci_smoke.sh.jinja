@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# 설치 직후 기동 확인(test.toml 의 smoke, Windows·Linux 공통). VENV_BIN: wheel 을 설치한 가상 환경의 실행 파일 폴더
+set -eu
+
+if [ "$RUNNER_OS" = Windows ]; then exe="$VENV_BIN/{{ app_name }}.exe"; else exe="$VENV_BIN/{{ app_name }}"; fi
+"$exe" --help > /dev/null
+# --- 앱 고유: 설치본 스모크(설정 없이 도는 dry-run) ---
+"$exe" {% if run_command %}{{ run_command }} {% endif %}--dry-run > /dev/null
+# --- 앱 고유 끝 ---

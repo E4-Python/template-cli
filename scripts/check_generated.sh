@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# 템플릿을 조합별로 생성해 생성물 검사(ruff check·ruff format --check·pytest·셸 문법·워크플로 YAML·actionlint)를 돌린다.
+# 템플릿을 조합별로 생성해 생성물 검사(ruff check·ruff format --check·pytest·셸 문법·워크플로 YAML·actionlint·공용 설정 검사)를 돌린다.
 # 사용: scripts/check_generated.sh [조합...]   조합: minimal config service docker sub update update-sub(기본 전부)
 #   sub: 설정+서비스+도커+앱 하위 명령(live,batch)
 #   update(-sub): minimal(하위 명령 live,batch) 생성·커밋 → copier update -d has_config=true → -d has_service=true,
 #   단계마다 배선·검사 확인(서비스를 켠 뒤 앱 소유 cli.py 를 안 고치면 서비스 반복 시험이 실패하는지도 확인)
-# 환경 변수: CHECK_OUT(생성 폴더 루트, 기본 임시 폴더), PYTHON(기본 3.15), COPIER(기본 copier==9.19.1)
+# 환경 변수: CHECK_OUT(생성 폴더 루트, 기본 임시 폴더), PYTHON(기본 3.15), COPIER(기본 copier==9.19.1),
+#   APP_CONFIG(공용 app_config.py 경로. 기본은 공개 저장소 E4-Actions/workflows 의 v1 에서 받음)
 # 토큰을 쓰지 않는다: e4cli 는 공개 배포 저장소(E4-Python/cli-base-dist) Release wheel 을
 # 생성물의 scripts/fetch_dist_wheels.py 가 SHA256SUMS 대조 뒤 받는다(비공개 git 의존을 받지 않음).
 set -euo pipefail
@@ -28,6 +29,36 @@ answers() {
     update | update-sub) echo "" ;;
     *) echo "알 수 없는 조합: $1 (minimal·config·service·docker·sub·update·update-sub)" >&2; return 2 ;;
   esac
+}
+
+# 생성된 .github/config/*.toml 을 공용 워크플로와 같은 검사기로 읽고, 답대로 값이 나오는지 확인
+# 사용: check_config <생성 폴더> <wheel 이름> <docker 답(true·false)>
+check_config() {
+  local json
+  json=$(uv run --quiet --no-project --python "$python" python -I "$APP_CONFIG" --repo "$1")
+  python3 - "$json" "$2" "$3" <<'PY'
+import json
+import sys
+
+config, dist, docker = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3] == "true"
+image = "ghcr.io/e4-python/" + dist.replace("_", "-") if docker else ""
+tags = ("win_amd64", "manylinux*_x86_64", "manylinux*_aarch64")
+expected = {
+    "dist_name": dist,
+    "linux_arm64": True,
+    "image": image,
+    "image_check": "bash scripts/ci_verify_image.sh" if docker else "",
+    "prepare": "bash scripts/ci_prepare.sh",
+    "smoke": "bash scripts/ci_smoke.sh",
+    "install_check": "bash scripts/ci_post_install.sh",
+    "assets": "bash scripts/ci_assets.sh",
+    "public_repo": "E4-Python/" + dist.replace("_", "-") + "-dist",
+}
+wrong = {k: (config[k], v) for k, v in expected.items() if config[k] != v}
+missing = {f"{dist}-*-{tag}.whl" for tag in tags} - set(config["public_expect"].splitlines())
+if wrong or missing or not config["public_check"]:
+    sys.exit(f"설정 값 불일치(실제, 기대): {wrong}, 없는 wheel 패턴: {sorted(missing)}")
+PY
 }
 
 git_ci() { git -c user.name=ci -c user.email=ci@example.com "$@"; }
@@ -132,41 +163,47 @@ check_one() {
 
   echo "::group::[$combo] 파일 구성"
   (cd "$dest" && find . -path ./.git -prune -o -type f -print | sort)
-  local expect_docker=false
-  [ "$combo" = docker ] && expect_docker=true
-  if $expect_docker; then
-    test -f "$dest/Dockerfile" && test -f "$dest/.dockerignore" && test -f "$dest/scripts/ci_verify_image.sh"
-  else
-    test ! -e "$dest/Dockerfile" && test ! -e "$dest/scripts/ci_verify_image.sh"
-  fi
+  local expect_docker=false f
+  case "$(answers "$combo")" in *has_docker=true*) expect_docker=true ;; esac
+  for f in Dockerfile .dockerignore scripts/ci_verify_image.sh; do
+    if $expect_docker; then test -f "$dest/$f"; else test ! -e "$dest/$f"; fi
+  done
   # 배포 저장소 README 원본(생성물 .gitignore 의 /dist/* 예외. 템플릿 쪽에서도 ignore 에 걸려 빠지기 쉬움)
   test -f "$dest/dist/README.md"
-  # 오프라인 묶음 만들기(download 셋)·설치·제거 스크립트·설치 확인(offline_check), release.yml 첨부·dist_expect·dist_branch_files 에 반영
-  local f
-  for f in download.py download.sh download.ps1 setup.sh setup.ps1 uninstall.sh uninstall.ps1 offline_check.py; do
+  # 오프라인 묶음 만들기(download 셋)·설치·제거 스크립트·설치 확인(offline_check)과 공용 워크플로가 부르는 훅
+  # (첨부와 공개 배포 목록의 일치는 생성물의 tests/test_workflows.py 가 훅을 돌려 확인)
+  for f in download.py download.sh download.ps1 setup.sh setup.ps1 uninstall.sh uninstall.ps1 offline_check.py \
+    ci_prepare.sh ci_smoke.sh ci_post_install.sh ci_assets.sh ci_dist_smoke.sh; do
     test -f "$dest/scripts/$f"
   done
   # 오프라인 설치 확인 워크플로(실제 실행은 앱 저장소 PR 이 함: 템플릿 저장소에는 Release 가 없음)
   test -f "$dest/.github/workflows/offline-check.yml"
   grep -q 'scripts/offline_check.py' "$dest/.github/workflows/offline-check.yml"
-  for f in assets/download.sh assets/download.ps1 assets/download-iex.ps1 assets/download.py \
-    assets/setup.sh assets/setup.ps1 'download-iex.ps1=download.ps1' \
-    assets/uninstall.sh assets/uninstall.ps1 assets/uninstall-iex.ps1 'uninstall-iex.ps1=uninstall.ps1' \
-    '^        download.py$' '^        setup.ps1$' '^        uninstall.sh$' 'manylinux\*_aarch64.whl' 'linux_arm64: true' \
-    '--os all --check'; do
-    grep -q -- "$f" "$dest/.github/workflows/release.yml" || { echo "[$combo] release.yml 에 $f 없음" >&2; exit 1; }
+  # 호출 파일은 공용 워크플로 하나만 부름(순서·단계를 다시 적지 않음)
+  for f in ci.yml:python-ci ci-wake.yml:ci-wake release.yml:python-release prune.yml:prune-dev pr-title.yml:pr-title; do
+    grep -q "^    uses: E4-Actions/workflows/.github/workflows/${f#*:}.yml@v1$" "$dest/.github/workflows/${f%%:*}" ||
+      { echo "[$combo] ${f%%:*} 가 공용 ${f#*:}.yml@v1 을 부르지 않음" >&2; exit 1; }
+    if grep -qE '^ +(steps|run|runs-on):' "$dest/.github/workflows/${f%%:*}"; then
+      echo "[$combo] 호출 파일 ${f%%:*} 에 단계가 있음" >&2
+      exit 1
+    fi
   done
   if [ "$combo" = minimal ]; then
     test ! -e "$dest/src/demo_minimal/config.py" && test ! -e "$dest/src/demo_minimal/config.example.yaml"
   fi
   echo "::endgroup::"
 
+  echo "::group::[$combo] 설정 파일(공용 app_config.py)"
+  check_config "$dest" "demo_$combo" "$expect_docker"
+  echo "::endgroup::"
+
   echo "::group::[$combo] 정적 검사(셸 문법·워크플로 YAML)"
   for f in "$dest"/scripts/*.sh "$dest"/.githooks/pre-push; do
     bash -n "$f"
-    # pre-push 는 git 이 넘기는 네 값을 다 읽어야 해서 안 쓰는 변수 경고(SC2034)만 뺌
-    if command -v shellcheck >/dev/null; then shellcheck -S warning -e SC2034 "$f"; fi
   done
+  # pre-push 는 git 이 넘기는 네 값을 다 읽어야 해서 안 쓰는 변수 경고(SC2034)만 뺌
+  uv run --quiet --no-project --with shellcheck-py shellcheck -S warning -e SC2034 \
+    "$dest"/scripts/*.sh "$dest"/.githooks/pre-push
   for f in "$dest"/.github/workflows/*.yml; do
     uv run --quiet --no-project --with pyyaml python -c \
       'import sys, yaml; yaml.safe_load(open(sys.argv[1], encoding="utf-8"))' "$f"
@@ -246,7 +283,6 @@ tests/test_wiring.py::test_service_run_repeats_and_writes_health_file'
     [[ $built == "$dist"-* ]]
     grep -q "^APP_GLOB='$dist-" scripts/install.sh
     grep -q "\$AppGlob = '$dist-" scripts/install.ps1
-    grep -q "^        $dist-\*-win_amd64.whl" .github/workflows/release.yml
     rm -rf "${out:?}/$combo-wheel"
   )
   echo "::endgroup::"
@@ -261,6 +297,13 @@ if [ "${1:-}" = --one ]; then
   check_one "$2"  # 하위 프로세스: set -e 가 그대로 적용됨(if 조건 안의 함수 호출은 set -e 가 꺼짐)
   exit 0
 fi
+
+if [ -z "${APP_CONFIG:-}" ]; then
+  APP_CONFIG=$(mktemp -d)/app_config.py
+  curl -fsSL --retry 3 --max-time 60 -o "$APP_CONFIG" \
+    https://raw.githubusercontent.com/E4-Actions/workflows/v1/scripts/app_config.py
+fi
+export APP_CONFIG
 
 failed=()
 for combo in "${combos[@]}"; do

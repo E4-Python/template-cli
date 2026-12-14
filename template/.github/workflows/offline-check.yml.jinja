@@ -85,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3
-        # release.yml 의 uv_version 과 같은 값
+        # 공용 릴리스(E4-Actions/workflows 의 scripts/app_config.py)의 uv 판과 같은 값
         with:
           version: '0.13.13'
       - name: 환경 확인(소요 시간·저장소 여유)

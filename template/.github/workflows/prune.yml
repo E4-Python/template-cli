@@ -1,4 +1,4 @@
-# 개발판 프리릴리스·태그{% if has_docker %}·GHCR 이미지 판{% endif %}을 수동으로 정리한다(기본 dry_run: 지울 목록만 출력). 자동 정리는 release.yml 이 main push 마다 한다.
+# 개발판 프리릴리스·태그·GHCR 이미지 판을 수동으로 정리한다(기본 dry_run: 지울 목록만 출력). 자동 정리는 release.yml 이 main push 마다 한다.
 name: prune
 
 on:
@@ -24,10 +24,9 @@ jobs:
       contents: write
       packages: write
     with:
-      runner: {% raw %}${{ vars.RUNNER_LIGHT }}{% endraw %}
-      keep: {% raw %}${{ fromJSON(inputs.keep) }}{% endraw %}
-      dry_run: {% raw %}${{ inputs.dry_run }}{% endraw %}
-{%- if has_docker %}
-      image: ghcr.io/{{ dist_repo.split('/')[0] | lower }}/{{ app_name }}
+      workflows_ref: v1
+      runner: ${{ vars.RUNNER_LIGHT }}
+      keep: ${{ fromJSON(inputs.keep) }}
+      dry_run: ${{ inputs.dry_run }}
+      image_from_config: true # .github/config/build.toml 의 image(없으면 Release·태그만)
       owner_type: orgs
-{%- endif %}

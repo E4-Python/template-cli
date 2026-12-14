@@ -1,57 +1,36 @@
-# main push·PR 마다 린트(ruff)·테스트(pytest)·wheel 빌드 확인. 올리는 일은 release.yml 이 맡는다.
+# PR 검사와 자동 병합의 입구. 순서는 공용 저장소의 python-ci.yml 이, 값은 .github/config/{build,test}.toml 이 정한다.
+#  - main 에서 실행(ci-wake.yml 이 띄움): PR 을 하나씩 최신 main 과 합쳐 검사하고 automerge 라벨이 있으면 squash 병합
+#  - 작업 브랜치에서 수동 실행: 그 브랜치를 최신 main 과 합친 검사만(워크플로를 바꾼 PR 은 자동 병합에서 빠지므로 이렇게 검사)
+# main push 에서는 돌지 않는다(전체 시험은 release.yml 이 함)
 name: ci
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: 큐가 스스로 다시 깨울 때 쓰는 시도 횟수(손으로 실행할 때는 그대로 둠)
+        type: string
+        default: '0'
 
-# 소스 읽기만 필요
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  runner:
-    runs-on: {% raw %}${{ vars.RUNNER_LIGHT }}{% endraw %}
-    timeout-minutes: 2
-    permissions: {}
-    outputs:
-      map: {% raw %}${{ steps.pick.outputs.map }}{% endraw %}
-    steps:
-      - id: pick
-        uses: E4-Actions/workflows/actions/pick-runner@v1
-        with:
-          status_url: {% raw %}${{ vars.ARC_STATUS_URL }}{% endraw %}
-
-  test:
-    needs: runner
-    runs-on: {% raw %}${{ fromJSON(needs.runner.outputs.map).linux }}{% endraw %}
-    # --- 앱 고유: 제한 시간(실측 근거. 기본은 의존성 설치 포함 1분 안팎에 러너 대기·설치 지연 여유) ---
-    timeout-minutes: 15
-    # --- 앱 고유 끝 ---
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.3.3
-        # release.yml 의 uv_version 과 같은 값으로 맞춘다(release_check 가 일치를 본다)
-        with:
-          enable-cache: true
-          version: '0.13.13'
-      # 의존 dist wheel 목록({{ dist_deps | map(attribute='name') | join('·') }})은 비공개 git 의존: 저장소마다 읽기 토큰을
-      # 이 단계의 git 설정(환경 변수)으로만 넘긴다(secret 이름은 <소스 저장소 이름 대문자>_TOKEN)
-      - run: uv sync --frozen
-        env:
-          GIT_CONFIG_COUNT: {{ dist_deps | length }}
-{%- for d in dist_deps %}
-{%- set repo_name = d.repo.split('/')[1] %}
-          GIT_CONFIG_KEY_{{ loop.index0 }}: url.https://x-access-token:{% raw %}${{{% endraw %} secrets.{{ repo_name | upper | replace('-', '_') | replace('.', '_') }}_TOKEN {% raw %}}}{% endraw %}@github.com/{{ d.repo }}.insteadOf
-          GIT_CONFIG_VALUE_{{ loop.index0 }}: https://github.com/{{ d.repo }}
+  ci:
+    uses: E4-Actions/workflows/.github/workflows/python-ci.yml@v1
+    permissions:
+      contents: read
+      pull-requests: write # PR 조회, 실패·충돌 댓글
+      statuses: write # 커밋 상태 merge-queue
+      actions: write # 다음 차례 깨우기
+    with:
+      attempt: {% raw %}${{ inputs.attempt }}{% endraw %}
+      workflows_ref: v1
+    secrets:
+      dist_app_id: {% raw %}${{ secrets.DIST_APP_ID }}{% endraw %}
+      dist_app_private_key: {% raw %}${{ secrets.DIST_APP_PRIVATE_KEY }}{% endraw %}
+      # 비공개 git 의존 읽기 토큰(줄마다 <소유자/저장소>=<토큰>, 저장소 이름은 uv.lock 주소와 대소문자까지 같게).
+      # secret 이름은 <소스 저장소 이름 대문자>_TOKEN
+      git_credentials: |
+{%- for repo in dist_deps | map(attribute='repo') | unique(case_sensitive=true) %}
+        {{ repo }}={% raw %}${{{% endraw %} secrets.{{ repo.split('/')[1] | upper | replace('-', '_') | replace('.', '_') }}_TOKEN {% raw %}}}{% endraw %}
 {%- endfor %}
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      # --- 앱 고유: pytest 마커(오래 걸리거나 외부 자원이 필요한 시험 제외) ---
-      - run: uv run pytest -q -p no:cacheprovider
-      # --- 앱 고유 끝 ---
-      # 판은 태그에서 계산하므로 얕은 clone 에서는 임의 판을 강제해 빌드만 확인
-      - run: uv build --wheel -o dist
-        env:
-          SETUPTOOLS_SCM_PRETEND_VERSION: 0.0.0.dev0

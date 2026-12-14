@@ -1,0 +1,38 @@
+{%- set dist_repos = [] -%}
+{%- for d in dist_deps %}{% set _ = dist_repos.append(d.repo ~ '-dist') %}{% endfor -%}
+# 무엇을 어디에 올리는지(항목 설명: E4-Actions/workflows README 의 "설정 파일")
+assets = "scripts/ci_assets.sh" # 이 스크립트가 만든 파일 전부가 소스 Release 첨부
+notes = "의존 wheel 은 설치 스크립트가 공개 {{ dist_repos | unique | join('·') }} 에서 받음. 설치는 배포 저장소 README 의 한 줄 설치 참고, 인터넷 없는 PC 용 묶음은 download.sh·download.ps1 로 만듦(docs/setup.md 의 오프라인 설치)"
+# 정식판을 로그인 없이 받는 공개 배포 저장소(secret DIST_APP_ID·DIST_APP_PRIVATE_KEY)
+public_repo = "{{ dist_repo }}"
+# 공개 Release 에 있어야 할 파일(wheel 은 platforms 로 정해지므로 적지 않음)
+public_files = [
+    "install.sh",
+    "install.ps1",
+    "download.sh",
+    "download.ps1",
+    "download.py",
+    "setup.sh",
+    "setup.ps1",
+    "uninstall.sh",
+    "uninstall.ps1",
+{%- if has_config %}
+    "config.example.yaml",
+{%- endif %}
+]
+# 공개 저장소 main 에 둘 파일 <첨부>[=<경로>]. public_files 에 없는 첨부는 main 에만 둠
+#  - *-iex.ps1: PS 5.1 irm | iex 는 BOM 문자를 첫 줄 명령으로 읽어 main 에는 BOM 없는 사본을 둠
+#  - download.py·setup.* 는 Release 에만 둠(download.sh 가 같은 태그 Release 에서 받음)
+public_main_files = [
+    "install.sh",
+    "install-iex.ps1=install.ps1",
+    "uninstall.sh",
+    "uninstall-iex.ps1=uninstall.ps1",
+    "download.sh",
+    "download-iex.ps1=download.ps1",
+{%- if has_config %}
+    "config.example.yaml",
+{%- endif %}
+    "dist-README.md=README.md",
+]
+public_check = "scripts/ci_dist_smoke.sh" # 공개 주소로 설치·제거(성공해야 main 승격)

@@ -1,14 +1,21 @@
-"""생성된 워크플로·이미지 파일의 약속 고정.
+"""호출 파일·설정 파일·훅 스크립트와 이미지 파일의 약속 고정.
 
-GitHub 호스트 러너 없음, ARM64 빌드, 이미지 검사·push 입력 일치, 제거 스크립트 첨부.
+공용 워크플로 호출(ref 일치·권한·비공개 의존 토큰), GitHub 호스트 러너 없음,
+훅이 만드는 첨부와 공개 배포 목록의 일치, 의존 wheel 의 플랫폼 고르기.
 
-실제 실행은 GitHub 에서만 확인된다. 여기서는 파일 모양이 약속에서 벗어나지 않는지만 본다.
+릴리스 순서는 공용 저장소(E4-Actions/workflows)가 정하고 실제 실행은 GitHub 에서만 확인된다.
 설치본 시험(tests 만 복사)에서는 저장소 파일이 없어 건너뜀.
 """
 
 from __future__ import annotations
 
+import os
+import platform
 import re
+import shutil
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -16,14 +23,36 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
+CONFIG = ROOT / ".github" / "config"
 pytestmark = pytest.mark.skipif(
     not (WORKFLOWS / "release.yml").is_file(),
     reason="워크플로 없음(설치본 시험)",
 )
+needs_bash = pytest.mark.skipif(
+    platform.system() != "Linux" or shutil.which("bash") is None,
+    reason="Linux bash 없음",
+)
 
-HAS_DOCKER = {{ 'True' if has_docker else 'False' }}
-PYTHON_WHEELS = "python-wheels.yml"
-DOCKER_IMAGE = "docker-image.yml"
+SHARED = "E4-Actions/workflows/.github/workflows/"
+# 호출 파일 → (공용 워크플로, 호출 job 권한). 안쪽에서 건너뛰는 job 의 권한까지 시작 전에
+# 검사되므로 모자라면 startup_failure
+CALLERS = {
+    "release.yml": (
+        "python-release.yml",
+        {"contents": "write", "packages": "write", "actions": "read"},
+    ),
+    "ci.yml": (
+        "python-ci.yml",
+        {
+            "contents": "read",
+            "pull-requests": "write",
+            "statuses": "write",
+            "actions": "write",
+        },
+    ),
+    "ci-wake.yml": ("ci-wake.yml", {"actions": "write"}),
+    "prune.yml": ("prune-dev.yml", {"contents": "write", "packages": "write"}),
+}
 # 러너 라벨로 허용하는 식: 저장소 변수 RUNNER_LIGHT 또는 pick-runner 가 만든 map
 RUNNER_RE = re.compile(
     r"^\$\{\{ (vars\.RUNNER_LIGHT|fromJSON\(needs\.runner\.outputs\.map\)\.(linux|windows)) \}\}$"
@@ -34,13 +63,23 @@ def _load(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
 
-def _calls(workflow: dict, target: str) -> dict[str, dict]:
-    """재사용 워크플로 `target` 을 부르는 잡 {이름: 잡}."""
-    return {
-        name: job
-        for name, job in workflow["jobs"].items()
-        if str(job.get("uses", "")).split("@")[0].endswith(target)
-    }
+def _config(name: str) -> dict:
+    return tomllib.loads((CONFIG / f"{name}.toml").read_text(encoding="utf-8"))
+
+
+def _run_hook(script: str, cwd: Path = ROOT, **env: str) -> subprocess.CompletedProcess[str]:
+    """훅 실행(기본 저장소 루트, `python` 은 시험을 돌리는 파이썬)."""
+    path = os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]])
+    return subprocess.run(
+        ["bash", str(ROOT / script)],
+        cwd=cwd,
+        env={**os.environ, "PATH": path, **env},
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
 
 
 def test_no_github_hosted_runner_anywhere() -> None:
@@ -63,75 +102,112 @@ def test_every_runner_label_comes_from_variable_or_pick_runner() -> None:
     assert seen > 0
 
 
-def test_wheels_build_both_linux_cpus_and_have_write_permission() -> None:
-    release = _load("release.yml")
-    calls = _calls(release, PYTHON_WHEELS)
-    assert calls
-    for name, job in calls.items():
-        assert job["with"]["linux_arm64"] is True, name
-        # stage: build 만 불러도 호출 잡에 contents: write 가 필요함(모자라면 startup_failure)
-        assert job["permissions"]["contents"] == "write", name
+@pytest.mark.parametrize("name", sorted(CALLERS))
+def test_caller_passes_permissions_and_matching_ref(name: str) -> None:
+    target, permissions = CALLERS[name]
+    workflow = _load(name)
+    [job] = workflow["jobs"].values()
+    called, _, ref = job["uses"].partition("@")
+    assert called == SHARED + target
+    assert job["permissions"] == permissions
+    # 보조 스크립트도 워크플로와 같은 판에서 받아야 함
+    if name != "ci-wake.yml":
+        assert job["with"]["workflows_ref"] == ref
+    # 동시 실행 묶음은 공용 쪽이 가짐
+    assert "concurrency" not in workflow and "concurrency" not in job
 
 
-def test_release_flows_split_stage_only_when_image_is_built() -> None:
-    release = _load("release.yml")
-    calls = _calls(release, PYTHON_WHEELS)
-    stages = {name: job["with"].get("stage") for name, job in calls.items()}
-    if HAS_DOCKER:
-        assert sorted(stages.values()) == ["build"] * 3 + ["finish"] * 3
-        for name, stage in stages.items():
-            if stage == "finish":
-                assert f"{name}-build" in release["jobs"][name]["needs"]
-    else:
-        assert set(stages.values()) == {None}
+def test_ci_passes_a_token_for_every_private_git_dependency() -> None:
+    [job] = _load("ci.yml")["jobs"].values()
+    lines = job["secrets"]["git_credentials"].splitlines()
+    tokens = dict(line.split("=", 1) for line in lines)
+    assert len(tokens) == len(lines)
+    sources = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    repos = {
+        source["git"].removeprefix("https://github.com/")
+        for source in sources["tool"]["uv"]["sources"].values()
+        if isinstance(source, dict) and "git" in source
+    }
+    assert set(tokens) == repos
+    for token in tokens.values():
+        assert re.fullmatch(r"\$\{\{ secrets\.[A-Z0-9_]+_TOKEN \}\}", token)
 
 
-def test_release_attaches_uninstall_and_aarch64_wheel() -> None:
-    release = _load("release.yml")
-    finishers = [
-        job["with"]
-        for job in _calls(release, PYTHON_WHEELS).values()
-        if job["with"].get("dist_repo") and "attach_files" in job["with"]
-    ]
-    assert finishers
-    for inputs in finishers:
-        expect = inputs["dist_expect"].split()
-        assert any(p.endswith("manylinux*_aarch64.whl") for p in expect)
-        assert {"uninstall.sh", "uninstall.ps1"} <= set(expect)
-        attach = inputs["attach_files"].split()
-        assert {"assets/uninstall.sh", "assets/uninstall.ps1"} <= set(attach)
-        assert "assets/uninstall-iex.ps1" in attach
-        assert "uninstall-iex.ps1=uninstall.ps1" in inputs["dist_branch_files"].split()
-        smoke = inputs["dist_smoke"]
-        assert "uninstall.sh" in smoke and "uninstall.ps1" in smoke
-        # 묶음 만들기 확인은 세 플랫폼 모두(--os all --check)
-        assert "--os all --check" in smoke and 'OFFLINE_OS = "all"' in smoke
-
-
-def test_pre_build_picks_arm64_dist_wheels_by_uname() -> None:
-    for job in _calls(_load("release.yml"), PYTHON_WHEELS).values():
-        pre_build = job["with"]["pre_build"]
-        assert "uname -m" in pre_build
-        assert "linux-arm64" in pre_build and "linux-x86_64" in pre_build
+def test_config_hooks_exist() -> None:
+    build, test, release = (_config(name) for name in ("build", "test", "release"))
+    hooks = [build["script"], build["prepare"], test["smoke"], test["install_check"]]
+    hooks += [release["assets"], release["public_check"]]
 {%- if has_docker %}
+    hooks.append(test["image_check"])
+{%- endif %}
+    for hook in hooks:
+        assert (ROOT / hook).is_file(), hook
 
 
-def test_image_check_and_push_use_the_same_build_inputs() -> None:
-    """검사(push: false)와 push 의 빌드 입력이 다르면 검사한 것과 다른 이미지가 올라간다."""
-    release = _load("release.yml")
-    jobs = _calls(release, DOCKER_IMAGE)
-    assert len(jobs) == 6
-    for flow in ("dev", "tagged", "cut"):
-        check, push = jobs[f"{flow}-image-check"]["with"], jobs[f"{flow}-image"]["with"]
-        assert check["push"] is False and push["push"] is True and push["skip_checks"] is True
-        assert check["platforms"] == push["platforms"] == "linux/amd64,linux/arm64"
-        for key in set(check) | set(push):
-            if key not in ("push", "skip_checks"):
-                assert check.get(key) == push.get(key), (flow, key)
-        # 이미지는 wheel 과 시험을 둘 다 통과한 뒤에만 올림
-        needs = set(release["jobs"][f"{flow}-image"]["needs"])
-        assert {f"{flow}-wheels", f"{flow}-image-check"} <= needs
-        assert f"{flow}-wheels-build" in release["jobs"][f"{flow}-image-check"]["needs"]
+@needs_bash
+def test_release_assets_match_public_lists(tmp_path: Path) -> None:
+    """정식판 첨부 = 공개 Release 파일 + 공개 저장소 main 전용 파일(남거나 모자라면 배포 실패)."""
+    release = _config("release")
+    proc = _run_hook(
+        release["assets"], CHANNEL="release", RELEASE_TAG="v1.2.3", ASSET_DIR=str(tmp_path)
+    )
+    assert proc.returncode == 0, proc.stderr
+    made = {p.name for p in tmp_path.iterdir()}
+    main_sources = {item.partition("=")[0] for item in release["public_main_files"]}
+    assert made == set(release["public_files"]) | main_sources
+    assert {"uninstall.sh", "uninstall.ps1"} <= set(release["public_files"])
+    # main 의 .ps1 은 BOM 없는 사본이어야 irm | iex 가 첫 줄을 명령으로 읽지 않음
+    for item in release["public_main_files"]:
+        source, _, target = item.partition("=")
+        if (target or source).endswith(".ps1"):
+            assert not (tmp_path / source).read_bytes().startswith(b"\xef\xbb\xbf"), item
+
+
+@needs_bash
+def test_dev_assets_are_install_scripts_only(tmp_path: Path) -> None:
+    proc = _run_hook(
+        _config("release")["assets"],
+        CHANNEL="dev",
+        RELEASE_TAG="1.2.3.dev4-g1a2b3c4",
+        ASSET_DIR=str(tmp_path),
+    )
+    assert proc.returncode == 0, proc.stderr
+    expected = {"install.sh", "install.ps1"{% if has_config %}, "config.example.yaml"{% endif %}}
+    assert {p.name for p in tmp_path.iterdir()} == expected
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("runner_os", "machine", "expected"),
+    [
+        ("Windows", "x86_64", "windows"),
+        ("Linux", "x86_64", "linux-x86_64"),
+        ("Linux", "aarch64", "linux-arm64"),
+    ],
+)
+def test_prepare_picks_dist_wheels_for_this_platform(
+    tmp_path: Path, runner_os: str, machine: str, expected: str
+) -> None:
+    log = tmp_path / "args"
+    for name, body in {"uname": f"echo {machine}", "python": f'echo "$@" >>"{log}"'}.items():
+        fake = tmp_path / name
+        fake.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        fake.chmod(0o755)
+    path = os.pathsep.join([str(tmp_path), os.environ["PATH"]])
+    # 임시 폴더에서 실행: 앱 고유 준비가 저장소에 파일을 남기지 않게. 의존 wheel 을 부른 인자만 봄
+    _run_hook(_config("build")["prepare"], cwd=tmp_path, RUNNER_OS=runner_os, PATH=path)
+    first = log.read_text(encoding="utf-8").splitlines()[0]
+    assert first == f"scripts/fetch_dist_wheels.py --platform {expected} --out wheels"
+
+
+def test_public_check_is_self_contained() -> None:
+    """저장소를 받지 않는 job 에서 내용만 돌므로 저장소 파일을 부르면 안 됨."""
+    text = (ROOT / _config("release")["public_check"]).read_text(encoding="utf-8")
+    code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    assert not [line for line in code if "scripts/" in line or "GITHUB_WORKSPACE" in line]
+    # 묶음 만들기 확인은 세 플랫폼 모두(--os all --check)
+    assert "--os all --check" in text and 'OFFLINE_OS = "all"' in text
+{%- if has_docker %}
 
 
 def test_dockerfile_uses_prebuilt_wheels_per_target_arch() -> None:

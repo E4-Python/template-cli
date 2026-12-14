@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Release 첨부 준비(release.toml 의 assets): ASSET_DIR 바로 아래에 만든 파일 전부가 소스 Release 첨부가 된다.
+#  - CHANNEL=dev: 판을 채운 설치 스크립트{% if has_config %}와 예시 설정{% endif %}만
+#  - CHANNEL=release: 설치·제거·오프라인 묶음(download 셋)·설치 래퍼{% if has_config %}·예시 설정{% endif %}과 배포 저장소 main 전용 파일
+#    (BOM 을 뗀 *-iex.ps1, dist-README.md)
+# 환경 변수: CHANNEL(dev·release), RELEASE_TAG, ASSET_DIR(이미 있는 폴더)
+set -eu
+
+case "$CHANNEL" in
+  dev)
+    filled=$(mktemp -d)
+    trap 'rm -rf "$filled"' EXIT
+    python scripts/fill_install_tags.py --out "$filled" --tag "$RELEASE_TAG"
+    cp "$filled/install.sh" "$filled/install.ps1" "$ASSET_DIR"/
+    ;;
+  release)
+    # install·download·uninstall 의 .sh·.ps1·-iex.ps1
+    python scripts/fill_install_tags.py --out "$ASSET_DIR" --tag "$RELEASE_TAG"
+    cp scripts/download.py scripts/setup.sh scripts/setup.ps1 "$ASSET_DIR"/
+    cp dist/README.md "$ASSET_DIR/dist-README.md"
+    ;;
+  *) echo "CHANNEL 값 오류: $CHANNEL(dev·release 중 하나)" >&2; exit 2 ;;
+esac
+{%- if has_config %}
+cp src/{{ package_name }}/config.example.yaml "$ASSET_DIR"/
+{%- endif %}

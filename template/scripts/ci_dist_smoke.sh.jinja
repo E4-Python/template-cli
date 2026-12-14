@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# 공개 배포 확인(release.toml 의 public_check): 공개 배포 저장소에서 토큰 없이 한 줄 설치·제거(Linux·Windows 러너).
+# 성공해야 배포 저장소 staging 이 main 으로 승격되고 latest 가 된다.
+# 저장소를 받지 않는 job 에서 이 파일의 내용만 돌므로 저장소의 다른 파일을 부를 수 없다.
+#  - DIST_STAGING_URL = raw/<staging 커밋 sha>(사용자 주소 raw/main 과 같은 경로): curl | bash, irm | iex(PS 5.1·pwsh)
+#  - DIST_TAG_URL = 그 태그의 Release 다운로드 폴더(판 고정 설치): curl | bash, iwr → -File 한 번
+#  - DIST_STAGING_URL 이 없으면(옛 판 재복사, staging 미변경) Release 경로만, Windows 는 두 PowerShell 모두
+#  - 마지막에 한 줄 uninstall(curl | bash, irm | iex, 판 고정 -File)로 지우고 실행 파일이 없는지 확인
+# 아래 PowerShell 명령은 셸이 아닌 PowerShell 이 변수를 푸는 문자열이라 작은따옴표로 둠
+# shellcheck disable=SC2016
+set -euo pipefail
+# 설치 스크립트가 uv 를 ~/.local/bin 등에 깔므로 PATH 에 넣고, exe 위치는 uv tool dir --bin 으로 찾음(없을 때만 ~/.local/bin)
+export PATH="$HOME/.local/bin:$PATH"
+staging="${DIST_STAGING_URL:-}"
+exe=""
+# 설치 뒤 exe 경로를 정하고 --help 확인
+check_exe() {
+  bin=$(uv tool dir --bin 2>/dev/null | tr -d '\r') || bin=""
+  [ -n "$bin" ] || bin="$HOME/.local/bin"
+  exe="$bin/{{ app_name }}$1"
+  [ -f "$exe" ] || { echo "설치된 $exe 없음" >&2; exit 1; }
+  "$exe" --help > /dev/null
+}
+# 회차마다 이전 exe 를 지워 이번 회차 설치가 만든 것만 확인
+clear_exe() { [ -z "$exe" ] || rm -f "$exe"; }
+# 제거 스크립트가 실행 파일을 지웠는지 확인
+check_gone() { [ ! -e "$exe" ] || { echo "제거 뒤에도 $exe 가 남음" >&2; exit 1; }; }
+if [ "$RUNNER_OS" = Windows ]; then
+  export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+  if [ -n "$staging" ]; then
+    for ps in powershell pwsh; do
+      clear_exe
+      # iex 뒤 부른 세션의 $Error 가 비어야 함(BOM 등으로 스크립트 일부가 명령으로 읽히면 남음)
+      if out=$("$ps" -NoProfile -Command '$Error.Clear(); irm "$env:DIST_STAGING_URL/install.ps1" | iex; if ($Error.Count -ne 0) { [Console]::Error.WriteLine("iex 뒤 남은 오류 " + $Error.Count + " 개"); $Error | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }' 2>&1); then rc=0; else rc=$?; fi
+      printf '%s\n' "$out"
+      [ "$rc" -eq 0 ] || { echo "$ps irm | iex 설치 실패(종료 코드 $rc)" >&2; exit 1; }
+      # pipefail 아래 printf | grep -q 는 grep 이 먼저 끝나면 SIGPIPE 로 실패할 수 있어 case 로 봄
+      case "$out" in *'is not recognized'*) echo "$ps iex 출력에 'is not recognized' 있음" >&2; exit 1 ;; esac
+      check_exe .exe
+    done
+    file_shells=powershell
+  else
+    file_shells="powershell pwsh"
+  fi
+  for ps in $file_shells; do
+    clear_exe
+    "$ps" -NoProfile -Command 'iwr "$env:DIST_TAG_URL/install.ps1" -OutFile $env:TEMP\{{ app_name }}-install.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-install.ps1 }'
+    check_exe .exe
+  done
+  # 오프라인 묶음 만들기 한 줄(확인 모드: uv 준비·같은 태그 download.py 받기·세 플랫폼(--os all) Release 파일 구성 확인까지, 받기 없음)
+  if [ -n "$staging" ]; then
+    powershell -NoProfile -Command '$env:OFFLINE_OS = "all"; $env:OFFLINE_CHECK = "1"; irm "$env:DIST_STAGING_URL/download.ps1" | iex'
+  fi
+  powershell -NoProfile -Command '$env:OFFLINE_OS = "all"; $env:OFFLINE_CHECK = "1"; iwr "$env:DIST_TAG_URL/download.ps1" -OutFile $env:TEMP\{{ app_name }}-download.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-download.ps1 }'
+  # 한 줄 제거: 마지막 tag 설치가 남아 있으므로 지워지는지 확인(staging 은 irm | iex, 판 고정은 -File, 이미 지워졌어도 종료 0)
+  if [ -n "$staging" ]; then
+    if out=$(powershell -NoProfile -Command '$Error.Clear(); irm "$env:DIST_STAGING_URL/uninstall.ps1" | iex; if ($Error.Count -ne 0) { [Console]::Error.WriteLine("iex 뒤 남은 오류 " + $Error.Count + " 개"); $Error | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }' 2>&1); then rc=0; else rc=$?; fi
+    printf '%s\n' "$out"
+    [ "$rc" -eq 0 ] || { echo "irm | iex 제거 실패(종료 코드 $rc)" >&2; exit 1; }
+    case "$out" in *'is not recognized'*) echo "uninstall iex 출력에 'is not recognized' 있음" >&2; exit 1 ;; esac
+    check_gone
+  fi
+  powershell -NoProfile -Command 'iwr "$env:DIST_TAG_URL/uninstall.ps1" -OutFile $env:TEMP\{{ app_name }}-uninstall.ps1 -UseBasicParsing; if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\{{ app_name }}-uninstall.ps1 }'
+  check_gone
+else
+  if [ -n "$staging" ]; then
+    curl -fsSL "$staging/install.sh" | bash
+    check_exe ""
+    curl -fsSL "$staging/uninstall.sh" | bash
+    check_gone
+  fi
+  curl -fsSL "$DIST_TAG_URL/install.sh" | bash
+  check_exe ""
+  # 한 줄 제거(판 고정 주소)
+  curl -fsSL "$DIST_TAG_URL/uninstall.sh" | bash
+  check_gone
+  # 오프라인 묶음 만들기 한 줄(확인 모드: uv 준비·같은 태그 download.py 받기·세 플랫폼(--os all) Release 파일 구성 확인까지, 받기 없음)
+  if [ -n "$staging" ]; then
+    curl -fsSL "$staging/download.sh" | bash -s -- --os all --check
+  fi
+  curl -fsSL "$DIST_TAG_URL/download.sh" | bash -s -- --os all --check
+fi

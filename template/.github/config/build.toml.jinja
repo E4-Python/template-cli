@@ -1,0 +1,11 @@
+# 무엇을 어떤 OS·CPU 용으로 만드는지(항목 설명: E4-Actions/workflows README 의 "설정 파일")
+# 설치본에서 확장 모듈인지 확인할 import 패키지(의존 dist wheel 포함)
+packages = ["{{ package_name }}"{% for d in dist_deps %}, "{{ d.name | replace('-', '_') }}"{% endfor %}]
+script = "scripts/build_cython_wheels.py"
+platforms = ["windows", "linux-x86_64", "linux-arm64"]
+prepare = "scripts/ci_prepare.sh" # 의존 dist wheel 받기
+{%- if has_docker %}
+image = "ghcr.io/{{ dist_repo.split('/')[0] | lower }}/{{ app_name }}"
+{%- endif %}
+# --- 앱 고유: Windows 러너 크기(의존 설치가 크면 windows_runner = "windows-large") ---
+# --- 앱 고유 끝 ---

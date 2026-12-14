@@ -9,6 +9,7 @@
   만든다(main 직접 push 금지). PR 제목은 Conventional Commits 다.
 - 반영 방식: queue. PR 에 `automerge` 라벨을 붙이면 `ci.yml` 이 최신 main 과 합친 상태로 검사하고 통과하면 squash 병합한다(라벨이 없으면 검사 결과만 남김).
   `.github/workflows/` 를 바꾼 PR 은 큐에서 빠지므로 `ci.yml` 을 그 브랜치로 수동 실행해 통과한 뒤 손으로 병합한다(`.github/config/` 변경은 빠지지 않음).
+  개발판·정식판 빌드가 도는 동안에는 이런 PR 을 병합하지 않는다(대상 커밋과 main 의 워크플로가 달라지면 GitHub 이 새 태그·Release 를 막아 403 으로 실패한다).
   큐는 `offline-check.yml` 결과를 기다리지 않으므로, 설치 스크립트·래퍼를 바꾼 PR 은 그 검사가 통과한 뒤 라벨을 붙인다.
 - CI·릴리스 순서는 공용 `E4-Actions/workflows`(`@v1`)에 있고 이 저장소에는 값(`.github/config/*.toml`)과 훅(`scripts/ci_*.sh`)만 둔다. 호출 파일에 단계·`concurrency` 를 더하지 않고, `uses:` 의 ref 와 `workflows_ref` 는 같게 유지한다.
 <!-- --- 앱 고유: 검사 pytest 명령(외부 자원 시험 마커 제외, 예 `pytest -m 'not rtsp'`. `.github/config/test.toml` 의 skip_markers 와 맞춤) --- -->

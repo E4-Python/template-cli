@@ -8,7 +8,11 @@ flowchart LR
   gh["<b>GitHub Actions</b><br/>[External System]<br/>비공개 저장소 CI"]
   var[("<b>저장소 변수</b><br/>[Container: GitHub]<br/>RUNNER_LIGHT(필수)")]
 
-  subgraph tmpl["template-cli·소비 저장소 [Software System]"]
+  subgraph app["프로그램 저장소 [Software System]"]
+    caller["<b>호출 파일</b><br/>[Container: YAML]<br/>시작 조건·권한"]
+  end
+
+  subgraph shared["E4-Actions/workflows v1 [Software System]"]
     front["<b>앞단 job</b><br/>[Container: YAML]<br/>runner·version"]
     build["<b>빌드·시험 job</b><br/>[Container: YAML]<br/>역할 map 사용"]
   end
@@ -20,7 +24,8 @@ flowchart LR
 
   winvm["<b>Windows 러너</b><br/>[Container: VM]<br/>Windows 빌드 VM"]
 
-  gh -->|"job 배정"| front
+  gh -->|"이벤트"| caller
+  caller -->|"uses"| front
   var -.->|"라벨 [필수]"| front
   front -->|"runs-on [arc-linux-xs]"| arc
   front -->|"역할 조회 [HTTPS]"| status
